@@ -83,15 +83,11 @@ const TABLES = {
       { name: 'status', label: '项目状态', type: 'select', options: PROJECT_STATUS, list: true, default: '进行中', badge: true },
       { name: 'manager', label: '项目经理', type: 'text', list: true, width: 100 },
       { name: 'progress', label: '完工进度(%)', type: 'percent', list: true, default: 0 },
-    // 表单专用的快捷录入（virtual = 不建库、不进数据）。
-    // 金额的唯一来源始终是合同，这里只是让「建项目」和「填金额」一次做完：
-    // 填了之后后端会自动建/更新这个项目的主合同。
-    {
-      name: '_main_contract', label: '收入合同额', type: 'money', virtual: true, quick: true, prefillFrom: 'contract_in',
-      placeholder: '填了自动建一份主合同',
-      hint: '本项目跟甲方签的合同金额。填了会自动帮你建一份主合同，已有则更新；'
-        + '分包、采购这些支出合同请到「合同管理」里录。',
-    },
+      {
+        name: '_main_contract', label: '收入合同额', type: 'money', virtual: true, quick: true,
+        placeholder: '可选，单位为元',
+        hint: '新建项目时填写，系统会自动帮你创建一份收入主合同。后续请在「合同管理」修改。',
+      },
       // 以下为虚拟列：不落库，由后端实时按合同/收付款汇总，列表与导出时可用
       { name: 'contract_in', label: '收入合同额', type: 'money', list: true, virtual: true, width: 118 },
       { name: 'contract_out', label: '支出成本', type: 'money', list: true, virtual: true, width: 112 },

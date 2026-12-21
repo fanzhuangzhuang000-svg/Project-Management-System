@@ -336,6 +336,7 @@ async function loginToken () {
   };
 
   await send('Page.enable'); await send('Runtime.enable'); await send('Network.enable');
+  await send('Page.bringToFront');
   await send('Emulation.setDeviceMetricsOverride', { width: 1680, height: 1050, deviceScaleFactor: 1, mobile: false });
   await send('Page.navigate', { url: BASE + '/' });
   await wait('!!document.body', 15000);
@@ -376,10 +377,14 @@ async function loginToken () {
     console.log(`\n═══ ${theme === 'dark' ? '深色' : '浅色'}主题 ═══`);
     for (const p of PAGES) {
       if (ONLY.length && !ONLY.some(k => p.name.includes(k) || p.hash.includes(k))) continue;
+      await send('Page.bringToFront');
       await send('Page.navigate', { url: BASE + '/#' + p.hash });
       await sleep(400);
       await ev(`document.documentElement.setAttribute('data-theme', ${JSON.stringify(theme)})`);
-      await wait('!!document.querySelector("main")', 12000);
+      if (!await wait('!!document.querySelector("main")', 12000)) {
+        c.kill();
+        throw new Error(p.name + ' 主内容未加载');
+      }
       await sleep(1600);   // 等图表/骨架屏收敛
       const r = await ev(AUDIT_FN);
       const effTheme = await ev(`document.documentElement.getAttribute('data-theme')`);
@@ -409,6 +414,7 @@ async function loginToken () {
     // 浮层（弹窗 / 下拉 / 面板）单独扫一遍
     if (!ONLY.length || ONLY.some(k => 'overlays'.includes(k) || '浮层'.includes(k))) {
       for (const ov of OVERLAYS) {
+        await send('Page.bringToFront');
         await send('Page.navigate', { url: BASE + '/#' + ov.hash });
         await sleep(500);
         await ev(`document.documentElement.setAttribute('data-theme', ${JSON.stringify(theme)})`);

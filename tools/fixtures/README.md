@@ -1,6 +1,6 @@
 # 测试素材（fixtures）
 
-这 7 个文件**入库**，克隆下来就能跑 `npm test`，不需要任何额外准备。
+下列文件都是随仓库提供的合成样本，克隆后可直接用于测试。
 
 ```
 contract.pdf              带文字层的合同（走 pdf-text 通道）
@@ -10,6 +10,7 @@ contract-scan.png         合同扫描件（走 OCR 通道，验证没被文字�
 import-partners.xlsx      导入：往来单位
 import-projects.xlsx      导入：项目（含 Excel 日期序列号）
 import-contracts-gbk.csv  导入：合同，GBK 编码（中文 Excel「另存为 CSV」的默认编码）
+import-invoice-tax.xlsx   发票税率，分别用百分比格式、文本 13% 和数值 13 表示
 import-contracts-utf8.csv 导入：合同，UTF-8 带 BOM
 ```
 

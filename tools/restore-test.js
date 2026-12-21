@@ -157,8 +157,35 @@ function countProjects (file) {
     // ── 4. 停服后还原 ──
     console.log('\n [4] 停服务 → 还原 → 数据必须回来');
     await stopServer(srv, port); srv = null;
+    // 只在临时子进程内注入单点故障。当前库与候选备份的项目数不同，误替换一定能检出。
+    const inject = path.join(TMPROOT, 'fault.cjs');
+    fs.writeFileSync(inject, `
+      if (process.env.FAIL_AT === 'backup') {
+        const db = require(process.cwd() + '/db.js');
+        db.backupTo = () => { throw new Error('模拟副本写入失败'); };
+      } else {
+        const fs = require('node:fs');
+        const original = fs.copyFileSync;
+        fs.copyFileSync = (src, dest, mode) => {
+          if (dest.includes('pms.db.restore-')) {
+            fs.writeFileSync(dest, 'incomplete');
+            throw new Error('ENOSPC');
+          }
+          return original(src, dest, mode);
+        };
+      }
+    `);
+    for (const [at, expected] of [['backup', '模拟副本写入失败'], ['stage', 'ENOSPC']]) {
+      const fail = await runTool(['--require', inject, 'tools/restore-backup.js'], dataDir, { FAIL_AT: at });
+      check(at + ' 写入失败时中止', fail.code !== 0 && fail.out.includes(expected), fail.out.slice(-180));
+      check(at + ' 失败后原库可读且未被替换', countProjects(dbFile) === afterDelete);
+    }
+    check('未留下不完整的候选文件', !fs.readdirSync(dataDir).some(f => f.includes('pms.db.restore-')));
     const r = await runTool(['tools/restore-backup.js'], dataDir);
     check('还原命令成功', r.code === 0, r.out.slice(-200).replace(/\s+/g, ' '));
+    const safety = fs.readdirSync(path.dirname(bkFile)).filter(name => name.includes('_before-restore'));
+    check('可定位并读回还原前副本', safety.length >= 2 && safety.every(name =>
+      countProjects(path.join(path.dirname(bkFile), name)) === afterDelete), safety.join(', '));
     check('还原后项目数回到备份时的值', countProjects(dbFile) === before, '现在 ' + countProjects(dbFile));
     check('还原后没有残留的 -wal（否则旧数据会被回放）',
       !fs.existsSync(dbFile + '-wal') || fs.statSync(dbFile + '-wal').size === 0,
@@ -201,6 +228,8 @@ function countProjects (file) {
       check('损坏的备份被拒绝（退出码非 0）', r.code !== 0, '退出码 ' + r.code);
       check('拒绝时说明了"当前数据没动"', /一个字节都没动|已中止/.test(r.out), r.out.slice(-160).replace(/\s+/g, ' '));
       check('拒绝之后项目数没变（好数据还在）', countProjects(dbFile) === before, `${before} → ${countProjects(dbFile)}`);
+      const forced = await runTool(['tools/restore-backup.js', 'pms_29991231_235959.db', '--force'], dataDir);
+      check('强制参数也不能绕过完整性检查', forced.code !== 0 && countProjects(dbFile) === before);
       try { fs.unlinkSync(broken) } catch { /* 忽略 */ }
     }
   } catch (e) {

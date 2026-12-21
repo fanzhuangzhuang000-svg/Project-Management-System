@@ -6,7 +6,7 @@
  * 而是删除前把「本次会被删掉的全部行」序列化成 JSON 存进 trash 表。
  * 好处是业务查询零改动、还原时原样写回（保留原 id，外键关系不断）。
  */
-const { db, nowISO, daysAgoISO } = require('./db.js');
+const { db, nowISO, daysAgoISO, deleteOneInTx } = require('./db.js');
 // 还原会把行写回原来的表（跨表、说不清是哪张）→ 记 '*'，宁可多失效一次
 const dirty = require('./dirty.js');
 // 多租户：只在 MULTI_TENANT=1 时生效，单机模式下 scope() 返回空串（SQL 一字不改）
@@ -68,7 +68,7 @@ function createTable () {
  * 收集"本次删除会波及的全部行 + 相关附件"，只读不写
  * @returns {{rows:Array, unlinked:Array, attachRefs:Array}}
  */
-function capture (table, ids) {
+function capture (table, ids, lockRows = false) {
   const attach = require('./attachments.js');
   const rows = [];
   const unlinked = [];
@@ -83,13 +83,15 @@ function capture (table, ids) {
     rows.push({ table: t, data: row });
   };
   const addAttach = (a) => {
-    if (seenAttach.has(a.id)) return;
+    if (a.detached || seenAttach.has(a.id)) return;
     seenAttach.add(a.id);
     attachRefs.push({ id: a.id, table_name: a.table_name, record_id: a.record_id });
   };
 
+  const scope = tenantCtx.scope('');
+  const lock = lockRows && db.dialect === 'postgres' ? ' FOR UPDATE' : '';
   for (const id of ids) {
-    const self = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id);
+    const self = db.prepare(`SELECT * FROM ${table} WHERE id = ?${scope ? ' AND ' + scope : ''}${lock}`).get(id);
     if (!self) continue;
     // ⚠️ 父记录先入数组。restore() 是按数组顺序 INSERT 的 ——
     //    子表排在父表前面的话，一旦以后给 schema 加上外键约束，还原就会全部失败。
@@ -122,7 +124,10 @@ function capture (table, ids) {
     for (const a of attach.list({ table_name: item.table, record_id: item.data.id }).rows) addAttach(a);
   }
   if (table === 'projects') {
-    for (const id of ids) for (const a of attach.list({ project_id: id }).rows) addAttach(a);
+    // 旧的 project_id 可能仍在转挂后的附件上。只补充未绑定业务记录的项目附件。
+    for (const id of ids) {
+      for (const a of attach.list({ project_id: id }).rows) if (!a.record_id) addAttach(a);
+    }
   }
 
   return { rows, unlinked, attachRefs };
@@ -137,6 +142,39 @@ function push (table, ids, payload, operator, label) {
     tenantCtx.stampTenant(),     // 单机模式下永远是 1
   );
   return Number(info.lastInsertRowid);
+}
+
+/** 将快照、解除关联和删除放在一个事务中。提交之后才允许清理文件。 */
+function move (table, ids, operator, label, keep = true) {
+  const attach = require('./attachments.js');
+  const unique = [...new Set(ids.map(Number))];
+  let trashId, refs, deleted = 0, keptFiles = 0, removedFiles = 0;
+  db.exec(db.dialect === 'postgres' ? 'BEGIN' : 'BEGIN IMMEDIATE');
+  try {
+    const payload = capture(table, unique, true);
+    if (!payload.rows.length) {
+      db.exec('ROLLBACK');
+      return { ok: true, deleted: 0, requested: unique.length, keptFiles: 0, removedFiles: 0 };
+    }
+    if (payload.rows.filter(x => x.table === table).length !== unique.length) {
+      throw new Error('选中的记录已经变动，请刷新后重试。');
+    }
+    trashId = push(table, unique, payload, operator, label);
+    refs = payload.attachRefs;
+    keptFiles = attach.detachRefs(refs, trashId);
+    if (keptFiles !== refs.length) throw new Error('附件已变动，请刷新后重试。');
+    for (const id of unique) deleted += deleteOneInTx(table, id);
+    if (deleted !== unique.length) throw new Error('记录已变动，请刷新后重试。');
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始错误 */ }
+    return { error: '移入回收站失败：' + e.message };
+  }
+  if (!keep) {
+    for (const ref of refs) removedFiles += attach.purgeDetached(ref.id, trashId);
+    keptFiles -= removedFiles;
+  }
+  return { ok: true, trashId, deleted, requested: unique.length, keptFiles, removedFiles };
 }
 
 function list (limit = 100) {
@@ -157,6 +195,13 @@ function get (id) {
   return { ...r, payload: safeParse(r.payload, { rows: [], unlinked: [], attachRefs: [] }) };
 }
 
+// 还原与定时清理可能同时读取同一快照。先在事务内争取这一条记录，失败时随事务退回。
+function claim (entry) {
+  const scope = tenantCtx.scope('');
+  const removed = db.prepare('DELETE FROM trash WHERE id = ?' + (scope ? ' AND ' + scope : '')).run(entry.id);
+  if (Number(removed.changes) !== 1) throw new Error('这条记录已被还原或清理，请刷新回收站。');
+}
+
 /**
  * 还原一条回收站记录
  * @returns {{ok?:boolean, restored?:number, skipped?:number, error?:string}}
@@ -167,36 +212,42 @@ function restore (id) {
   const { rows = [], unlinked = [], attachRefs = [] } = entry.payload || {};
   const attach = require('./attachments.js');
   let restored = 0;
-  let skipped = 0;
+  let skipped = 0, reattached = 0;
+  const inserted = new Set();
+  const conflicts = [];
 
   db.exec('BEGIN');
   try {
+    claim(entry);
     for (const item of rows) {
       const exists = db.prepare(`SELECT 1 FROM ${item.table} WHERE id = ?`).get(item.data.id);
       if (exists) { skipped++; continue; }   // id 已被占用（极少见），跳过而不是覆盖
       const cols = Object.keys(item.data);
       db.prepare(`INSERT INTO ${item.table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`)
         .run(...cols.map(c => item.data[c]));
+      inserted.add(`${item.table}:${item.data.id}`);
       restored++;
     }
-    // 把"只解除关联"的接回去
     for (const u of unlinked) {
-      if (!db.prepare(`SELECT 1 FROM ${u.table} WHERE id = ?`).get(u.id)) continue;
-      db.prepare(`UPDATE ${u.table} SET ${u.field} = ? WHERE id = ?`).run(u.ref, u.id);
+      const target = `${entry.table_name}:${u.ref}`;
+      const scope = tenantCtx.scope('');
+      const updated = inserted.has(target) && db.prepare(
+        `UPDATE ${u.table} SET ${u.field} = ? WHERE id = ? AND ${u.field} IS NULL${scope ? ' AND ' + scope : ''}`
+      ).run(u.ref, u.id);
+      if (!updated?.changes) conflicts.push({ table: u.table, id: u.id, field: u.field });
     }
-    db.prepare('DELETE FROM trash WHERE id = ?').run(entry.id);
+    for (const ref of attachRefs) {
+      const target = !ref.record_id || inserted.has(`${ref.table_name}:${ref.record_id}`);
+      if (target && attach.reattach(ref, entry.id)) reattached++;
+      else conflicts.push({ table: 'attachments', id: ref.id });
+    }
     db.exec('COMMIT');
     dirty.mark('*');
   } catch (e) {
-    db.exec('ROLLBACK');
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始错误 */ }
     return { error: '还原失败：' + e.message };
   }
-  // 附件接回（失败不影响数据还原结果）
-  let reattached = 0;
-  for (const ref of attachRefs) {
-    try { reattached += attach.reattach(ref); } catch { /* 忽略 */ }
-  }
-  return { ok: true, restored, skipped, reattached };
+  return { ok: true, restored, skipped, reattached, conflicts };
 }
 
 /** 彻底删除（同时删掉当时保留的附件文件） */
@@ -205,10 +256,19 @@ function purge (id) {
   if (!entry) return { error: '回收站里没有这条记录' };
   const attach = require('./attachments.js');
   let files = 0;
-  for (const ref of entry.payload.attachRefs || []) {
-    try { files += attach.remove(ref.id).deleted; } catch { /* 忽略 */ }
+  const afterCommit = [];
+  db.exec('BEGIN');
+  try {
+    claim(entry);
+    for (const ref of entry.payload.attachRefs || []) {
+      files += attach.purgeDetached(ref.id, entry.id, afterCommit);
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* 保留原始错误 */ }
+    return { error: '清理失败：' + e.message };
   }
-  db.prepare('DELETE FROM trash WHERE id = ?').run(entry.id);
+  for (const discard of afterCommit) discard();
   return { ok: true, removedFiles: files };
 }
 
@@ -246,7 +306,7 @@ function stats () {
   let bytes = 0;
   try {
     const attach = require('./attachments.js');
-    const rows = db.prepare('SELECT payload FROM trash' + (tcS ? ` WHERE ${tcS}` : '')).all();
+    const rows = db.prepare('SELECT id, payload FROM trash' + (tcS ? ` WHERE ${tcS}` : '')).all();
     for (const row of rows) {
       const text = row.payload || '';
       bytes += Buffer.byteLength(text, 'utf8');
@@ -254,7 +314,7 @@ function stats () {
       for (const ref of (p && p.attachRefs) || []) {
         try {
           const a = attach.get(ref.id);
-          if (a && a.size) bytes += Number(a.size) || 0;
+          if (a?.detached && a.trash_id === row.id) bytes += Number(a.size) || 0;
         } catch { /* 附件已被清理，不算 */ }
       }
     }
@@ -262,4 +322,4 @@ function stats () {
   return { entries: r.n, rows: r.c, keepDays: KEEP_DAYS, bytes };
 }
 
-module.exports = { createTable, capture, push, list, get, restore, purge, purgeAll, autoPurge, stats, KEEP_DAYS };
+module.exports = { createTable, move, capture, push, list, get, restore, purge, purgeAll, autoPurge, stats, KEEP_DAYS };

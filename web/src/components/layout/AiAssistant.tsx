@@ -358,7 +358,7 @@ export function AiAssistant({ dash }: { dash?: Dashboard | null }) {
     <div className="pointer-events-none fixed inset-0 z-[500]">
       {open && (
         <div
-          className="pointer-events-auto absolute bottom-6 right-6 flex flex-col overflow-hidden rounded-card bg-surface shadow-pop"
+          className="assistant-panel pointer-events-auto absolute bottom-6 right-6 flex flex-col overflow-hidden rounded-card bg-surface shadow-pop"
           style={{ width: size.w, height: size.h }}
           onDragOver={e => { e.preventDefault(); if (!drag) setDrag(true) }}
           onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDrag(false) }}
@@ -615,7 +615,7 @@ export function AiAssistant({ dash }: { dash?: Dashboard | null }) {
           onMouseLeave={() => setHover(false)}
           title="智能项目分析助手"
           className={cn(
-            'pointer-events-auto absolute bottom-6 right-6 flex h-14 w-14 items-center justify-center rounded-full text-white transition-all duration-200',
+            'pointer-events-auto absolute bottom-6 right-6 hidden xl:flex h-14 w-14 items-center justify-center rounded-full text-white transition-all duration-200',
             hover ? '-translate-y-1' : '',
           )}
           style={{

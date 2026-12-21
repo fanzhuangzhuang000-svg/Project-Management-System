@@ -10,8 +10,20 @@ import { titleOf } from '@/lib/nav'
 import { Modal, useConfirm, useToast } from '@/components/ui/overlay'
 import { Button, Field, Input, Pill } from '@/components/ui/primitives'
 import { http } from '@/lib/api'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { X } from 'lucide-react'
 import { cn } from '@/lib/utils'
+
+function useMedia(query: string) {
+  const [wide, setWide] = useState(() => window.matchMedia(query).matches)
+  useEffect(() => {
+    const media = window.matchMedia(query)
+    const update = () => setWide(media.matches)
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [query])
+  return wide
+}
 
 export function AppShell() {
   const { user, meta, dash, trashCount, settings } = useApp()
@@ -22,24 +34,40 @@ export function AppShell() {
   // 辅助栏：只在工作台/报表这类「总览页」显示（设计稿：右侧栏跟着工作台走）
   const showAside = ['/', '/dashboard', '/reports'].includes(loc.pathname)
   const isProjectLedger = !!matchPath('/t/projects', loc.pathname)
+  const wide = useMedia('(min-width: 1280px)')
+  const desktop = useMedia('(min-width: 1024px)')
+  const drawer = useRef<HTMLDialogElement>(null)
+  const main = useRef<HTMLElement>(null)
+  useEffect(() => {
+    drawer.current?.close()
+    main.current?.scrollTo({ top: 0 })
+  }, [loc.pathname])
 
   if (!user) return null
+  const sidebar = <Sidebar perms={user.perms} badges={{ trash: trashCount, attachments: dash?.totals?.attachment_count }} />
+  const summary = showAside && <DashAside dash={dash} user={user} onOpenTodo={() => setTodoOpen(true)} />
 
   return (
-    <div className="flex h-screen overflow-hidden">
-      <Sidebar perms={user.perms} dash={dash} badges={{ trash: trashCount, attachments: dash?.totals?.attachment_count }} />
+    <div className="flex h-dvh overflow-hidden">
+      {desktop ? sidebar : <dialog ref={drawer} aria-label="主菜单" className="nav-drawer"
+        onClick={e => { if (e.target === e.currentTarget || (e.target as Element).closest('a')) drawer.current?.close() }}>
+        <button className="absolute right-1 top-3 z-40 rounded-lg p-3 text-ink-600" aria-label="关闭菜单"
+          onClick={() => drawer.current?.close()}><X size={18} /></button>
+        {sidebar}
+      </dialog>}
 
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar
           user={user}
           dash={dash}
+          onOpenMenu={() => drawer.current?.showModal()}
           onOpenTodo={() => setTodoOpen(true)}
           onOpenProfile={() => setProfileOpen(true)}
         />
 
         <div className="flex min-h-0 flex-1">
-          <main className={cn('min-w-0 flex-1 overflow-y-auto px-6 pt-5',
-            isProjectLedger ? 'flex flex-col pb-3' : 'pb-24')}>
+          <main ref={main} className={cn('min-w-0 flex-1 overflow-y-auto px-3 pt-4 sm:px-5 lg:px-6 lg:pt-5',
+            isProjectLedger ? 'ledger-main pb-20 lg:flex lg:flex-col lg:pb-3' : 'pb-24')}>
             <div className="shrink-0">
               {/* 数据库结构升级失败（正常时不渲染任何东西）—— 比授权更靠前：
                   授权到期只是不能录入，结构不对是录错了都不知道 */}
@@ -49,17 +77,17 @@ export function AppShell() {
               <LicenseBanner />
 
               {/* 面包屑（轻量，不占视觉重量） */}
-              <div className="mb-4 flex items-center gap-2 text-tiny text-ink-400">
-                <span>{S.system_name}</span>
+              <div className="mb-4 hidden items-center gap-2 text-tiny text-ink-400 sm:flex">
+                <span className="max-w-[65%] truncate">{S.system_name}</span>
                 <span className="text-ink-200">/</span>
                 <span className="text-ink-500">{titleOf(loc.pathname, meta?.tables || {})}</span>
               </div>
             </div>
             <Outlet />
+            {!wide && summary}
           </main>
 
-          {/* 右侧辅助栏（320px）：欢迎卡 / 常用功能 / 排行 / 公告 */}
-          {showAside && <DashAside dash={dash} user={user} />}
+          {wide && summary}
         </div>
       </div>
 

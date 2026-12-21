@@ -35,7 +35,7 @@ export function Sidebar({
   return (
     <aside
       className={cn(
-        'relative z-30 flex h-full flex-none flex-col transition-[width] duration-200 ease-out',
+        'app-sidebar relative z-30 flex h-full flex-none flex-col transition-[width] duration-200 ease-out',
         collapsed ? 'w-[76px]' : 'w-[220px]',
       )}
       style={{
@@ -56,8 +56,7 @@ export function Sidebar({
         </span>
         {!collapsed && (
           <div className="min-w-0 leading-tight">
-            <div className="truncate text-[15px] font-bold text-ink-900" title={S.system_name}>{S.system_name}</div>
-            <div className="truncate text-[11px] tracking-[0.12em] text-ink-400">ELV PMS</div>
+            <div className="line-clamp-2 text-[14px] font-bold leading-snug text-ink-900" title={S.system_name}>{S.system_name}</div>
           </div>
         )}
       </div>
@@ -89,11 +88,12 @@ export function Sidebar({
                 className="overflow-hidden transition-[max-height] duration-200 ease-out"
                 style={{ maxHeight: collapsed || !closed ? 640 : 0 }}
               >
-                {(collapsed ? group.items.slice(0, 1) : group.items).map(item => (
+                {group.items.map(item => (
                   <NavLink
                     key={item.key}
                     to={item.to}
                     title={collapsed ? item.label : undefined}
+                    aria-label={item.label}
                     className={({ isActive }) => cn('nav-item mx-3', collapsed && 'justify-center px-0', isActive && 'active')}
                   >
                     {({ isActive }) => (

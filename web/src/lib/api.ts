@@ -237,7 +237,7 @@ export interface Meta {
   version: string
   tables: Record<string, TableDef>
   order: string[]
-  options: Record<string, { value: number; label: string }[]>
+  options: Record<string, { value: number; label: string; disabled?: boolean }[]>
   dbFile: string
   dataDir: string
   port: number
@@ -454,6 +454,49 @@ const post = <T = any>(path: string, body?: unknown) =>
  * `trashError` 非空 = 回收站没存下快照 —— 记录已经删了，但**还原不了**。
  * 这种情况下界面必须明说，不能还拿「30 天内可还原」当承诺。
  */
+export interface ImportField {
+  name: string
+  label: string
+  type: FieldDef['type']
+  required: boolean
+  refTable: string | null
+  options: string[]
+}
+export interface ImportTable {
+  table: string
+  label: string
+  fields: ImportField[]
+}
+export interface ImportMeta {
+  tables: ImportTable[]
+  order: string[]
+  maxMB: number
+  accept: string
+}
+export interface ImportResult {
+  table: string
+  label: string
+  headers: string[]
+  cols: (string | null)[]
+  mapped: string[]
+  unknownHeaders: string[]
+  totalRows: number
+  inserted: number
+  skipped: number
+  newPartnerCount: number
+  newPartners: string[]
+  notes: string[]
+  errors: { line: number; messages: string[] }[]
+  truncated: number
+  preview: {
+    line: number
+    ok: boolean
+    row?: Record<string, string | number | null>
+    matches?: Record<string, { label: string; kind: 'exact' | 'fuzzy' | 'create' }>
+    messages?: string[]
+  }[]
+}
+
 export interface DeleteResult {
   ok?: boolean
   deleted?: number
@@ -513,7 +556,7 @@ export const http = {
   /* 项目 */
   project: (id: number | string) => api<any>(`/api/project/${id}`),
   statement: (id: number | string) => api<any>(`/api/statement/${id}`),
-  generatePlan: (contractId: number | string, force = false) => post<any>(`/api/contract/${contractId}/plan`, { force }),
+  generatePlan: (contractId: number | string, force: boolean, revision: string) => post<any>(`/api/contract/${contractId}/plan`, { force, revision }),
   backfillInvoices: () => post<any>('/api/invoices/backfill'),
 
   /* 账号 */
@@ -525,7 +568,7 @@ export const http = {
 
   /* 回收站 / 日志 */
   trash: () => api<{ rows: any[]; stats: { entries: number; rows: number; bytes: number } }>('/api/trash'),
-  restore: (id: number) => post<{ ok: boolean; restored: number; skipped: number; reattached: number }>(`/api/trash/${id}/restore`),
+  restore: (id: number) => post<{ ok: boolean; restored: number; skipped: number; reattached: number; conflicts: {table: string; id: number}[] }>(`/api/trash/${id}/restore`),
   purge: (id: number) => post(`/api/trash/${id}/purge`),
   purgeAll: () => post<{ purged: number }>('/api/trash/purge-all'),
   logs: (params: Record<string, string | number> = {}) => {
@@ -569,14 +612,14 @@ export const http = {
   },
 
   /* 导入 */
-  importMeta: () => api<any>('/api/import/meta'),
+  importMeta: () => api<ImportMeta>('/api/import/meta'),
   importTemplateUrl: (table: string) => `/api/import/template/${table}`,
-  runImport: (table: string, file: File, opts: { preview?: boolean; autoCreatePartners?: boolean } = {}) => {
+  runImport: (table: string, file: File, opts: { preview: boolean; autoCreatePartners?: boolean }) => {
     const fd = new FormData()
     fd.append('file', file)
     if (opts.autoCreatePartners) fd.append('auto_create_partners', '1')
     const qs = opts.preview ? '?preview=1' : ''
-    return api<any>(`/api/import/${table}${qs}`, { method: 'POST', body: fd })
+    return api<ImportResult>(`/api/import/${table}${qs}`, { method: 'POST', body: fd })
   },
 
   /* ---------------- AI 助手 ---------------- */

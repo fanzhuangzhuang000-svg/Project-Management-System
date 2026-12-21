@@ -50,9 +50,10 @@ const post = async (p, body, cookie) => {
 
 (async () => {
   console.log('[1] 生成与校验');
-  const m = L.makeLicense('万祥机电设备有限公司', '2027-12-31');
+  const validUntil = day(451);
+  const m = L.makeLicense('万祥机电设备有限公司', validUntil);
   check('能生成授权码', !!m.code && m.code.startsWith('ELV3.'), m.code ? m.code.slice(0, 24) + '…' : '');
-  check('公司名和到期日回填正确', m.company === '万祥机电设备有限公司' && m.expiry === '2027-12-31');
+  check('公司名和到期日回填正确', m.company === '万祥机电设备有限公司' && m.expiry === validUntil);
   check('不填账号数 → 不限', m.seats === 0, 'seats=' + m.seats);
 
   const m20 = L.makeLicense('万祥机电设备有限公司', '2027-12-31', 20);
@@ -77,7 +78,7 @@ const post = async (p, body, cookie) => {
   check('空公司名被拒绝', !!L.makeLicense('', '2027-12-31').error);
 
   console.log('\n[3] 三档状态');
-  check('还有 451 天 → ok', L.licenseStatus(L.makeLicense('A', '2027-12-31').code, TODAY).status === 'ok');
+  check('还有 451 天 → ok', L.licenseStatus(L.makeLicense('A', validUntil).code, TODAY).status === 'ok');
   const warn = L.licenseStatus(L.makeLicense('A', day(20)).code, TODAY);
   check('还有 20 天 → warn', warn.status === 'warn', `${warn.daysLeft} 天`);
   check('第 30 天正好进入提醒', L.licenseStatus(L.makeLicense('A', day(30)).code, TODAY).status === 'warn');
@@ -88,7 +89,7 @@ const post = async (p, body, cookie) => {
   check('过期当天不算过期', L.licenseStatus(L.makeLicense('A', day(0)).code, TODAY).readOnly === false);
 
   console.log('\n[4] 防伪');
-  const good = L.makeLicense('真公司', '2027-01-01').code;
+  const good = L.makeLicense('真公司', validUntil).code;
   check('原码有效', L.licenseStatus(good, TODAY).status === 'ok');
   check('改最后一位就失效',
     L.licenseStatus(good.slice(0, -1) + (good.slice(-1) === 'A' ? 'B' : 'A'), TODAY).status === 'invalid');
@@ -101,7 +102,7 @@ const post = async (p, body, cookie) => {
   check('换掉 payload 但签名不变 → 无效',
     L.licenseStatus(`ELV3.${forgedPayload}.${good.split('.')[2]}`, TODAY).status === 'invalid');
   check('公司名里的 | 不会破坏格式',
-    L.licenseStatus(L.makeLicense('A|B公司', '2027-01-01').code, TODAY).status === 'ok');
+    L.licenseStatus(L.makeLicense('A|B公司', validUntil).code, TODAY).status === 'ok');
 
   console.log('\n[4b] 老码兼容（ELV1 / ELV2 不能因改造而作废）');
   const b64u = (s) => Buffer.from(s).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');

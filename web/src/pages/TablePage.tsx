@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import {
-  Plus, Search, Download, Trash2, Pencil, ArrowUpDown, ChevronLeft, ChevronRight,
+  Plus, Search, Download, Trash2, Pencil, ArrowUp, ArrowDown, ArrowUpDown, ChevronLeft, ChevronRight,
   Inbox, Calendar, FileSpreadsheet, Link2, FolderKanban, Wallet, AlertTriangle,
   TrendingUp, Coins, ReceiptText, Package, Wrench, Building2, FilePenLine, ScrollText,
 } from 'lucide-react'
@@ -51,6 +51,22 @@ export default function TablePage() {
 
   const canWrite = !!user?.perms && (user.perms.all || user.perms.write.includes(table))
 
+  // 消费一次快捷录入参数。关闭表单或刷新列表都不能重复打开。
+  const [search, setSearch] = useSearchParams()
+  const [preset, setPreset] = useState<{ direction: string }>()
+  useEffect(() => {
+    const quick = search.get('quick')
+    if (!quick || !def || !canWrite) return
+    if (table === 'payments' && (quick === 'in' || quick === 'out')) setPreset({ direction: quick })
+    else if (quick === 'new') setPreset(undefined)
+    else return
+    setEditing(null)
+    setFormOpen(true)
+    const next = new URLSearchParams(search)
+    next.delete('quick')
+    setSearch(next, { replace: true })
+  }, [table, search, setSearch, def, canWrite])
+
   /* ---------- 取数 ---------- */
   const load = useCallback(async () => {
     if (!def) return
@@ -63,11 +79,14 @@ export default function TablePage() {
         limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE,
       })
       if (requestId !== requestSeq.current) return
+      const last = Math.max(1, Math.ceil(r.total / PAGE_SIZE))
+      if (page > last) { setPage(last); return }
       setRows(r.rows); setTotal(r.total); setSums(r.sums || {})
+      setSelected(ids => ids.filter(id => r.rows.some(row => row.id === id)))
     } catch (e) {
       if (requestId !== requestSeq.current) return
       toast((e as Error).message, 'err')
-      setRows([])
+      setRows([]); setSums({}); setTotal(0); setSelected([])
     } finally {
       if (requestId === requestSeq.current) setBusy(false)
     }
@@ -76,6 +95,7 @@ export default function TablePage() {
   // projects / contracts 等模块复用同一个组件。切换模块时必须清掉上一张表的
   // 页码、搜索和筛选，否则用户会落在旧的第 2 页或旧筛选里，误以为新记录没保存。
   useEffect(() => {
+    setRows(null); setTotal(0); setSums({})
     setQ('')
     setFilters({})
     setSort('')
@@ -83,8 +103,11 @@ export default function TablePage() {
     setPage(1)
     setSelected([])
   }, [table])
-  useEffect(() => { setSelected([]) }, [q, filters, page])
-  useEffect(() => { const t = setTimeout(load, 240); return () => clearTimeout(t) }, [load])
+  useEffect(() => { setSelected([]) }, [q, filters, page, sort, order])
+  useEffect(() => {
+    const t = setTimeout(load, 200)
+    return () => { clearTimeout(t); requestSeq.current++ }
+  }, [load])
 
   // 浏览器会按实际内容调整列宽。冻结列以相邻表头的真实宽度为准，
   // 在长项目名、不同窗口宽度和没有勾选列的只读模式下都能贴齐。
@@ -229,26 +252,26 @@ export default function TablePage() {
       const body = (
         <div className="space-y-3">
           <div className="text-body text-ink-500">
-            合同「{name}」金额 <b className="text-ink-900">¥{fmtMoney(p.contract?.amount)}</b>，
+            合同「{name}」最终金额 <b className="text-ink-900">¥{fmtMoney(p.contract?.amount)}</b>，
             按付款条款将生成 <b className="text-ink-900">{nodes.length}</b> 个收付款节点：
           </div>
           <div className="max-h-56 overflow-y-auto rounded-tile bg-slate-50 p-3">
             {nodes.map((n, i) => (
-              <div key={i} className="flex items-center gap-3 py-1.5 text-tiny">
+              <div key={i} className="flex flex-wrap items-center gap-2 py-1.5 text-tiny">
                 <span className="w-16 flex-none text-ink-500">{n.phase}</span>
                 <span className={cn('w-12 flex-none rounded-full px-2 text-center',
                   n.direction === 'in' ? 'bg-emerald-50 text-emerald-600' : 'bg-red-50 text-red-500')}>
                   {n.direction === 'in' ? '收' : '付'}
                 </span>
-                <span className="w-14 flex-none text-right tnum text-ink-900">¥{fmtMoney(n.amount)}</span>
-                <span className="text-ink-400">计划日 {n.due_date || '按合同日期推算'}</span>
+                <span className="flex-1 whitespace-nowrap text-right tnum text-ink-900">¥{fmtMoney(n.amount)}</span>
+                <span className="w-full text-right text-ink-500 sm:w-auto">计划日 {n.due_date || '按合同日期推算'}</span>
               </div>
             ))}
           </div>
+          {p.warnings?.map((w: string) => <p className="text-sm text-amber-700" key={w}>{w}</p>)}
           {existN > 0 && (
             <div className="rounded-tile bg-amber-50 px-3.5 py-2.5 text-tiny text-amber-700">
-              这份合同已经有 {existN} 个计划节点了。继续生成会把这 {existN} 个节点删掉重建，
-              之前手工调整过的节点会丢失。
+              将覆盖现有 {existN} 个计划节点的金额和日期。同阶段保留附件和备注，未匹配的旧节点会移除。
             </div>
           )}
         </div>
@@ -260,7 +283,7 @@ export default function TablePage() {
         existN > 0,
       )
       if (!ok) return
-      const r: any = await http.generatePlan(row.id, existN > 0)
+      const r: any = await http.generatePlan(row.id, existN > 0, p.revision)
       toast(`已生成 ${r.created} 个收付款计划节点`, 'ok')
       ;(r.warnings || []).forEach((w: string) => toast(w, 'warn', 6000))
       void refreshDash()
@@ -320,27 +343,24 @@ export default function TablePage() {
   const rawListFields = def.fields.filter(f => f.list)
   // 项目台账最常同时核对的是「项目名称」和「应收余额」。
   // 把余额提前到名称旁边，避免用户为了看剩余应收款先滚到表格底部再横向拖动。
-  const listFields = table === 'projects'
-    ? [
-        ...rawListFields.filter(f => ['code', 'name', 'receivable'].includes(f.name)),
-        ...rawListFields.filter(f => !['code', 'name', 'receivable'].includes(f.name)),
-      ]
+  const priority = ['name', 'receivable', 'status', 'progress', 'manager', 'client_id', 'code']
+  const listFields = isProjectLedger
+    ? [...priority.flatMap(k => rawListFields.filter(f => f.name === k)),
+        ...rawListFields.filter(f => !priority.includes(f.name))]
     : rawListFields
+  const hasFilters = q.trim() || Object.values(filters).some(Boolean)
   const filterFields = def.fields.filter(f => (f.type === 'select' || f.type === 'ref') && f.list).slice(0, 3)
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
   const allChecked = rows?.length ? rows.every(r => selected.includes(r.id)) : false
 
   return (
     <div className={isProjectLedger ? 'project-ledger-page flex min-h-0 flex-1 flex-col gap-4' : 'space-y-4'}>
-      {/* ══════ 欢迎条 ══════ */}
-      <Card className="flex shrink-0 flex-wrap items-center gap-4 px-6 py-5">
+      <div className="flex shrink-0 flex-wrap items-center gap-3">
         <div className="min-w-0">
-          <h1 className="text-page text-ink-900">
-            {user?.name || '管理员'}，{greetWord()}
-          </h1>
-          <p className="mt-1 text-body text-ink-500">{SUBTITLE[table] || `管理${def.label}数据，随时掌握进展`}</p>
+          <h1 className="text-page text-ink-900">{def.label}</h1>
+          <p className="mt-1 hidden text-body text-ink-500 sm:block">{SUBTITLE[table]}</p>
         </div>
-        <div className="ml-auto flex items-center gap-3">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           {table === 'invoices' && canWrite && (
             <Button variant="soft" onClick={async () => {
               const ok = await confirm('自动关联收款到发票？',
@@ -352,7 +372,7 @@ export default function TablePage() {
               <Link2 size={16} /> 自动关联收款
             </Button>
           )}
-          <a className="btn btn-soft" href={http.exportUrl(table, { q, ...filters })}>
+          <a className="btn btn-soft" href={http.exportUrl(table, { q, ...filters, sort, order })}>
             <Download size={16} /> 导出
           </a>
           {canWrite && (
@@ -361,18 +381,18 @@ export default function TablePage() {
             </Button>
           )}
         </div>
-      </Card>
+      </div>
 
       {/* ══════ 小指标卡 ══════ */}
       {!!strip.length && (
-        <div className="grid shrink-0 grid-cols-2 gap-4 xl:grid-cols-4">
+        <div className="ledger-metrics grid shrink-0 grid-cols-2 gap-2 sm:gap-3 lg:grid-cols-4">
           {strip.map((s, i) => (
-            <Card key={i} hover className="flex items-center gap-3.5 p-4">
-              <IconTile icon={s.icon} tone={s.tone} />
+            <Card key={i} className="flex items-center gap-3 p-3 sm:p-4">
+              <IconTile icon={s.icon} tone={s.tone} size="sm" className="hidden sm:flex" />
               <div className="min-w-0">
                 <div className="text-tiny text-ink-400">{s.label}</div>
                 <div className="mt-0.5 flex items-baseline gap-1">
-                  <span className="text-[22px] font-extrabold tnum leading-none text-ink-900">{s.value}</span>
+                  <span className="text-[19px] font-bold tnum leading-tight sm:text-[22px] text-ink-900">{s.value}</span>
                   <span className="text-tiny text-ink-400">{s.unit}</span>
                 </div>
               </div>
@@ -383,11 +403,11 @@ export default function TablePage() {
 
       {/* ══════ 主体：数据表格 ══════ */}
       <div className={isProjectLedger ? 'flex min-h-0 flex-1 flex-col' : 'grid grid-cols-1 gap-4'}>
-        <Card className={cn(isProjectLedger && 'flex min-h-0 flex-1 flex-col')}>
+        <Card className={cn('ledger-table-wrap min-w-0', isProjectLedger && 'flex min-h-0 flex-1 flex-col')}>
           {/* 工具条 */}
-          <div className={cn('flex shrink-0 flex-wrap items-center gap-2.5 px-5 pt-5 pb-3',
+          <div className={cn('ledger-tools flex shrink-0 flex-wrap items-center gap-2 p-3 sm:p-4',
             isProjectLedger && 'project-ledger-toolbar')}>
-            <div className="relative w-[240px]">
+            <div className="relative w-full sm:w-[228px]">
               <Search size={15} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-400" />
               <Input value={q} onChange={e => { setQ(e.target.value); setPage(1) }}
                 placeholder={`搜索${def.label}…`} className="!h-9 !pl-9 text-tiny" />
@@ -397,7 +417,7 @@ export default function TablePage() {
                 ? (meta?.options?.[f.refTable!] || []).map(o => ({ value: String(o.value), label: o.label }))
                 : (f.options || []).map(o => (typeof o === 'string' ? { value: o, label: o } : o))
               return (
-                <Select key={f.name} value={filters[f.name] || ''}
+                <Select key={f.name} aria-label={f.label} value={filters[f.name] || ''}
                   onChange={e => { setFilters(s => ({ ...s, [f.name]: e.target.value })); setPage(1) }}
                   className="!h-9 w-auto min-w-[120px] text-tiny">
                   <option value="">全部{f.label}</option>
@@ -405,15 +425,16 @@ export default function TablePage() {
                 </Select>
               )
             })}
-            <span className="ml-auto text-tiny text-ink-400">共 {total} 条</span>
+            {hasFilters && <button className="px-1 text-tiny text-blue-600" onClick={() => { setQ(''); setFilters({}); setPage(1) }}>清除筛选</button>}
+            <span className="ml-auto whitespace-nowrap text-tiny text-ink-500" aria-live="polite">{busy ? '查询中…' : `共 ${total} 条`}</span>
           </div>
 
           {/* 选中操作条 */}
           {selected.length > 0 && (
-            <div className={cn('mx-5 mb-3 flex items-center gap-3 rounded-tile bg-blue-50 px-4 py-2.5',
+            <div className={cn('mx-3 mb-3 flex flex-wrap items-center gap-3 rounded-tile bg-blue-50 px-4 py-2.5',
               isProjectLedger && 'shrink-0 flex-wrap')}>
               <span className="text-tiny font-medium text-blue-700">已选 {selected.length} 条</span>
-              <a className="btn btn-sm btn-soft !h-8 !px-3 text-tiny" href={http.exportUrl(table, { q, ...filters })}>导出所选</a>
+              <a className="btn btn-sm btn-soft !h-8 !px-3 text-tiny" href={http.exportUrl(table, { q, ...filters, sort, order, ids: selected.join(',') })}>导出所选</a>
               {canWrite && (
                 <Button size="sm" variant="danger" onClick={doBatchDelete}>
                   <Trash2 size={14} /> 批量删除
@@ -434,7 +455,7 @@ export default function TablePage() {
               hint={canWrite ? `点右上角「新建${def.label}」开始录入` : '当前筛选条件下没有记录'} />
           ) : (
             <div className={cn(
-              'overflow-x-auto px-2 pb-2',
+              'overflow-x-auto pb-2',
               isProjectLedger && 'project-ledger-scroll',
             )}
               ref={isProjectLedger ? tableScrollRef : undefined}
@@ -443,48 +464,54 @@ export default function TablePage() {
               tabIndex={isProjectLedger ? 0 : undefined}
             >
               <table className={cn(
-                'tbl min-w-full',
+                'tbl ledger-table min-w-full',
                 isProjectLedger && 'project-ledger-table',
               )}>
                 <thead>
                   <tr>
                     {canWrite && (
                       <th className={cn('w-10', table === 'projects' && 'project-ledger-sticky project-ledger-check')}>
-                        <input type="checkbox" checked={allChecked}
+                        <input type="checkbox" aria-label="选择本页全部记录" checked={allChecked}
+                          ref={el => { if (el) el.indeterminate = selected.length > 0 && !allChecked }}
                           onChange={e => setSelected(e.target.checked ? rows.map(r => r.id) : [])}
                           className="h-4 w-4 cursor-pointer rounded accent-blue-500" />
                       </th>
                     )}
                     {listFields.map(f => (
-                      <th key={f.name} style={{ minWidth: f.width }} className={cn(
+                      <th key={f.name} style={{ minWidth: f.width }}
+                        aria-sort={sort !== f.name ? 'none' : order === 'asc' ? 'ascending' : 'descending'} className={cn(
+                        f.type === 'money' && 'text-right',
                         table === 'projects' && f.name === 'name' && 'project-ledger-sticky project-ledger-name',
                         table === 'projects' && f.name === 'receivable' && 'project-ledger-sticky project-ledger-balance',
                       )}>
                         <button onClick={() => toggleSort(f.name)}
                           className="inline-flex items-center gap-1 transition-colors duration-200 hover:text-brand">
                           {f.label}
-                          <ArrowUpDown size={11} className={cn('transition-opacity', sort === f.name ? 'text-brand opacity-100' : 'opacity-30')} />
+                          {sort !== f.name ? <ArrowUpDown size={12} className="opacity-50" />
+                            : order === 'asc' ? <ArrowUp size={14} className="text-blue-600" /> : <ArrowDown size={14} className="text-blue-600" />}
                         </button>
                       </th>
                     ))}
-                    <th className="text-right">操作</th>
+                    <th className="ledger-actions text-right">操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   {rows.map(r => (
-                    <tr key={r.id} className={cn(selected.includes(r.id) && 'bg-blue-50/60')}>
+                    <tr key={r.id} aria-selected={selected.includes(r.id)} className={cn(selected.includes(r.id) && 'bg-blue-50/60')}>
                       {canWrite && (
                         <td className={cn(
                           table === 'projects' && 'project-ledger-sticky project-ledger-check',
                           selected.includes(r.id) && table === 'projects' && 'bg-blue-50',
                         )}>
-                          <input type="checkbox" checked={selected.includes(r.id)}
+                          <input type="checkbox" aria-label={`选择记录 ${r.id}`} checked={selected.includes(r.id)}
                             onChange={e => setSelected(s => e.target.checked ? [...s, r.id] : s.filter(x => x !== r.id))}
                             className="h-4 w-4 cursor-pointer rounded accent-blue-500" />
                         </td>
                       )}
                       {listFields.map(f => (
                         <td key={f.name} className={cn(
+                          f.type === 'money' && 'text-right whitespace-nowrap',
+                          (f.type === 'date' || f.name === 'code') && 'whitespace-nowrap',
                           table === 'projects' && f.name === 'name' && 'project-ledger-sticky project-ledger-name',
                           table === 'projects' && f.name === 'receivable' && 'project-ledger-sticky project-ledger-balance',
                           selected.includes(r.id) && table === 'projects' && ['name', 'receivable'].includes(f.name) && 'bg-blue-50',
@@ -492,7 +519,7 @@ export default function TablePage() {
                           {renderCell(table, f, r, meta)}
                         </td>
                       ))}
-                      <td className="text-right">
+                      <td className="ledger-actions text-right">
                         <div className="flex items-center justify-end gap-1">
                           {table === 'projects' && (
                             <Link to={`/p/${r.id}`} className="rounded-[10px] px-2.5 py-1 text-tiny text-brand transition-colors duration-200 hover:bg-blue-50">
@@ -529,9 +556,9 @@ export default function TablePage() {
 
           <div className={cn(isProjectLedger && 'project-ledger-footer')}>
             {/* 合计行 */}
-            {rows?.length ? (
+            {rows?.length && listFields.some(f => f.type === 'money') ? (
               <div className="mx-5 mb-4 flex flex-wrap items-center gap-x-5 gap-y-1.5 rounded-tile bg-slate-50 px-4 py-2.5">
-                <span className="text-tiny font-medium text-ink-500">本页合计</span>
+                <span className="text-tiny font-medium text-ink-500">筛选合计 · {total} 条{table === 'invoices' ? '（不含作废金额）' : ''}</span>
                 {listFields.filter(f => f.type === 'money').map(f => (
                   <span key={f.name} className="text-tiny text-ink-500">
                     {f.label} <b className="tnum text-ink-900">¥{fmtMoney(sums[f.name] || 0)}</b>
@@ -561,30 +588,21 @@ export default function TablePage() {
 
       {confirmNode}
       <RecordForm
-        open={formOpen} table={table} record={editing} meta={meta!}
-        onClose={() => setFormOpen(false)}
+        open={formOpen} table={table} record={editing} meta={meta!} preset={preset}
+        onClose={() => { setFormOpen(false); setPreset(undefined) }}
         onSaved={afterRecordSaved}
       />
     </div>
   )
 }
 
-function greetWord() {
-  const h = new Date().getHours()
-  if (h < 6) return '凌晨好'
-  if (h < 12) return '上午好'
-  if (h < 14) return '中午好'
-  if (h < 18) return '下午好'
-  return '晚上好'
-}
-
 const SUBTITLE: Record<string, string> = {
-  projects: '实时掌握项目进展，优化资源分配，提升交付效率',
+  projects: '查看项目进度、合同金额和应收余额，点击项目名称查看明细。',
   contracts: '收入与支出合同集中管理，变更金额自动计入最终金额',
   contract_changes: '增补、削减、工期与范围调整都记在这里，已确认的会计入合同最终金额',
   schedules: '按付款条款拆出的收付款节点，自动冲抵实际收付款',
   payments: '每一笔回款与付款，登记后自动冲抵对应的计划节点',
-  invoices: '销项与进项分开管理，并与收款自动勾稽',
+  invoices: '作废发票保留原记录，金额不计入开票和对账汇总。',
   expenses: '真实发生的人工、材料、分包等支出，决定项目的真实利润',
   materials: '设备线缆采购清单，跟踪到货与安装进度',
   maintenance: '质保期内的报修与处理记录，区分质保内外',
@@ -611,7 +629,7 @@ function renderCell(table: string, f: any, r: Row, meta: any) {
     return <span className={cn('tnum', danger ? 'font-semibold text-down' : 'text-ink-900')}>¥{fmtMoney(v)}</span>
   }
 
-  if (f.type === 'percent') return <span className="tnum text-ink-700">{n0(v)}%</span>
+  if (f.type === 'percent' && f.name !== 'progress') return <span className="tnum text-ink-700">{n0(v)}%</span>
 
   if (f.name === 'progress') {
     return (
@@ -655,7 +673,7 @@ function renderCell(table: string, f: any, r: Row, meta: any) {
   const txt = v === null || v === undefined || v === '' ? null : String(v)
   if (!txt) return <span className="text-ink-300">—</span>
   if (table === 'projects' && f.name === 'name') {
-    return <span className="block max-w-[260px] text-ink-900 [overflow-wrap:anywhere]">{txt}</span>
+    return <Link to={`/p/${r.id}`} className="block min-w-[168px] max-w-[260px] font-semibold text-ink-900 hover:text-blue-600 [overflow-wrap:anywhere]">{txt}</Link>
   }
   return <span className={cn(truncateClass(f))} title={txt.length > 24 ? txt : undefined}>{txt}</span>
 }

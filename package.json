@@ -4,7 +4,7 @@
   "private": true,
   "description": "弱电智能化工程项目管理系统",
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "start": "node server.js",

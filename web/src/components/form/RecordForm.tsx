@@ -29,10 +29,9 @@ export function RecordForm({
   const def = meta.tables[table]
   const toast = useToast()
   const fields = useMemo(
-    // quick 字段是「表单专用的快捷录入」：本身是虚拟列（不落库），
-    // 但要出现在表单里，填了由后端转成真实的关联记录
-    () => def.fields.filter(f => f.form !== false && (!f.virtual || f.quick) && !f.calc),
-    [def],
+    // 快捷建合同仅用于新项目。编辑时不能把项目汇总回填成原签约金额。
+    () => def.fields.filter(f => f.form !== false && (!f.virtual || (f.quick && !record?.id)) && !f.calc),
+    [def, record?.id],
   )
 
   const [val, setVal] = useState<Record<string, any>>({})
@@ -52,9 +51,8 @@ export function RecordForm({
     if (!open) return
     const base: Record<string, any> = {}
     for (const f of fields) {
-      // 快捷字段在库里没有值，编辑时从它声明的来源列带出来（比如项目的合同额）
       base[f.name] = record
-        ? (record[f.name] ?? (f.quick && f.prefillFrom ? record[f.prefillFrom] : undefined) ?? '')
+        ? (record[f.name] ?? '')
         : (preset?.[f.name] ?? f.default ?? (f.type === 'multi' ? '' : ''))
     }
     if (record?.id) base.id = record.id
@@ -142,11 +140,16 @@ export function RecordForm({
         width="lg"
         footer={<>
           <Button variant="ghost" onClick={onClose}>取消</Button>
-          <Button variant="primary" onClick={submit} disabled={busy}>
+          <Button variant="primary" onClick={submit} disabled={busy || uploading}>
             {busy ? '保存中…' : '保存'}
           </Button>
         </>}
       >
+        {record?.id && table === 'projects' && (
+          <p className="mb-4 rounded-tile bg-blue-50 px-4 py-3 text-sm text-blue-700">
+            收入合同额由合同和已确认变更汇总。请在「合同管理」或「合同变更」中调整金额。
+          </p>
+        )}
         <div className="grid grid-cols-1 gap-x-5 gap-y-4 pb-2 sm:grid-cols-2">
           {fields.map(f => {
             const full = f.span === 2 || f.type === 'textarea' || f.type === 'multi'
@@ -310,7 +313,7 @@ function renderField(
   onChange: (v: any) => void,
   toggleMulti: (k: string, opt: string) => void,
   meta: Meta,
-  extra?: { extra?: { value: number; label: string }[]; onQuickCreate?: () => void },
+  extra?: { extra?: { value: number; label: string; disabled?: boolean }[]; onQuickCreate?: () => void },
 ) {
   switch (f.type) {
     case 'textarea':
@@ -335,7 +338,7 @@ function renderField(
         <div className="flex items-center gap-2">
           <Select value={value ?? ''} onChange={e => onChange(e.target.value)} className="flex-1">
             <option value="">请选择{f.label}</option>
-            {merged.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+            {merged.map(o => <option key={o.value} value={o.value} disabled={o.disabled}>{o.label}</option>)}
           </Select>
           {extra?.onQuickCreate && (
             <button

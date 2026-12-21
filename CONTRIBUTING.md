@@ -6,7 +6,7 @@
 
 | 项目 | 要求 |
 |---|---|
-| Node.js | 18 以上（推荐 22，与 Docker 镜像一致） |
+| Node.js | 22.13.0 或以上，源码运行与测试都使用内置 `node:sqlite` |
 | 数据库 | 默认 SQLite，**不需要装任何数据库**。测 PostgreSQL 才需要 |
 | 依赖 | 纯 JS/WASM，**零原生二进制**，`npm install` 不会编译 |
 
@@ -32,54 +32,20 @@ npm run build      # 产物输出到 ../public（服务直接读这里）
 npm test
 ```
 
-### ⚠️ 第一次 clone：先准备测试素材
+### 测试数据和环境
 
-`tools/fixtures/` 里的素材**不入 Git**（是真实合同的扫描件与导出文件，不能进版本历史），
-所以新克隆的仓库直接 `npm test` 会有测试因找不到素材而报错。
-
-**实测（干净克隆、服务与测试同端口）跑不起来的 9 个套件**：
-
-| 套件 | 缺什么 |
-|---|---|
-| `batch-test.js` | `fixtures/contract.pdf` |
-| `import-test.js` | `fixtures/import-*.xlsx/csv` |
-| `features-test.js` | `fixtures/contract.pdf` |
-| `ocr-chain-test.js` | `fixtures/contract.pdf` |
-| `ui-react-test.js` | `fixtures/contract.pdf`、`contract-scan.jpg` |
-| `verify-installed.js` | `fixtures/invoice.pdf` + 先产出安装包 exe |
-| `verify-pro-edition.js` | 真实 PG + MinIO 栈 |
-| `ai-test.js` | 真实 AI 密钥（另有一处依赖 `contract.pdf`） |
-| `reseed-atomic-test.js` | 与素材无关（见下） |
-
-`reseed-atomic-test.js` 在干净克隆上被 CI 跳过，**不是因为缺素材**——它压的是
-`/api/demo/seed` 反复重建的并发一致性，**需要服务全程在跑**（CI 的 GitHub Actions
-runner 服务进程生命周期复杂，曾被观察到测试打到了别的实例上）。在本地与服务
-同端口跑是正常的（材料数稳定在 12，读不到 0 也不累积 13）。
+`tools/fixtures/` 中的合同、发票和工作簿都是合成件，见 [测试素材说明](tools/fixtures/README.md)。只允许加入虚构的测试数据。运行验证前请将 `PMS_DATA_DIR` 指向独立空目录，并使用空闲的 `PMS_TEST_PORT`。测试会重置测试管理员口令、读写业务行和清理测试文件。
 
 ```bash
-# 导入用的表格类素材，脚本能生成
-python tools/fixtures/make-fixtures.py
-
-# 扫描件与 PDF 必须自备，脚本造不出有意义的 OCR 噪声
-# 字段期望值见 tools/fixtures/README.md
+node tools/ledger-test.js
+node tools/run-all.js --ci
 ```
 
-其余 16 个套件（单元、权限、授权、多租户、备份还原、迁移、凭据脱敏、发布工作流…）
-**不依赖素材，正常跑**。细节见 [tools/fixtures/README.md](tools/fixtures/README.md)。
+台账测试自己创建临时 SQLite 库，覆盖计划覆盖、已确认变更、作废发票、批量导入、回收站和所选导出。完整 CI 还会重建前端并执行浏览器和 HTTP 测试。Windows 交付包按工作流在构建完成后单独验证。缺少可选环境的项目会列为未执行。
 
-### CI 里跑什么
+### PostgreSQL 集成
 
-GitHub Actions 跑的是：
-
-```bash
-PMS_CI=1 node tools/run-all.js --ci
-```
-
-它会**跳过**上面那 9 个套件（跳过清单在 `tools/run-all.js` 的 `CI_SKIP`，
-每一条都注明了跳过原因），只跑能在干净克隆上真正跑起来的那 16 个。
-所以**推上去的 CI 是绿的，不代表全量回归是绿的** —— 素材相关的回归要靠本地有素材时手动跑。
-
-恢复某个套件（比如素材改成脱敏件入库）时，从 `CI_SKIP` 里删掉对应行即可。
+将 `PG_TEST_URL` 指向专用的本机 PostgreSQL 17 测试实例，使用有建库权限的测试账号。运行 `node tools/verify-pro-edition.js` 验证连接中断、事务回滚、并发生成计划、金额汇总、附件往返和备份内容。测试会生成独立库名，只删除本次创建的库。默认启动本地 S3 模拟服务。缺少 `pg_dump` 时检查 JSON 内的实际记录，有完整客户端时还会执行还原并读取还原后的记录。CI 通过 `PMS_TEST_MINIO_PORT` 指向临时容器，并通过 `PMS_REQUIRE_PG_DUMP=1` 强制测试自定义格式备份和还原。
 
 ## 打交付包
 

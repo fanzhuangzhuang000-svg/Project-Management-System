@@ -117,12 +117,23 @@ const countFiles = (dir) => {
     console.log(`    文件数 ${countFiles(root)}`);
 
     // deploy.sh 语法：优先用 Git Bash，其次 WSL
-    const bash = ['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\usr\\bin\\bash.exe']
-      .find(p => fs.existsSync(p));
+    const candidates = ['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\usr\\bin\\bash.exe'];
+    // 便携版 Git 可能只提供 usr/bin/sh.exe。仅在确认它是 GNU Bash 后使用。
+    if (process.platform === 'win32') {
+      const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true });
+      if (git.status === 0 && git.stdout.trim()) {
+        const bin = path.resolve(git.stdout.trim(), '../../..', 'usr', 'bin');
+        candidates.push(path.join(bin, 'bash.exe'), path.join(bin, 'sh.exe'));
+      }
+    } else candidates.push('/bin/bash', '/usr/bin/bash');
+    const bash = candidates.find(p => fs.existsSync(p) && /GNU bash/i.test(
+      spawnSync(p, ['--version'], { encoding: 'utf8', windowsHide: true }).stdout || ''));
     const script = path.join(root, 'deploy', 'deploy.sh');
     let shOk = null;
     if (bash) {
-      shOk = spawnSync(bash, ['-n', script], { encoding: 'utf8', windowsHide: true }).status === 0;
+      const r = spawnSync(bash, ['-n', script], { argv0: 'bash', encoding: 'utf8', windowsHide: true });
+      shOk = r.status === 0;
+      if (!shOk) console.error(r.error || r.stderr);
     } else {
       // PATH 上的 bash.exe 是 WSL shim，直接跑会吐乱码警告并返回非 0，
       // 必须走 wsl.exe -e 才是真的检查语法

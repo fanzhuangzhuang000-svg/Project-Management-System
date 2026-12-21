@@ -28,8 +28,8 @@ export default function StatementPage() {
   const s = (data.stats || {}) as Record<string, number>
   const paymentsIn = (data.payments || []).filter((x: any) => x.direction === 'in')
   const paymentsOut = (data.payments || []).filter((x: any) => x.direction === 'out')
-  const invOut = (data.invoices || []).filter((x: any) => x.direction === 'out')
-  const invIn = (data.invoices || []).filter((x: any) => x.direction === 'in')
+  const invOut = (data.invoices || []).filter((x: any) => !x.voided && x.direction === 'out')
+  const invIn = (data.invoices || []).filter((x: any) => !x.voided && x.direction === 'in')
 
   return (
     <div className="space-y-4">
@@ -82,15 +82,15 @@ export default function StatementPage() {
         {/* 合同明细 */}
         <Section title="合同明细" count={data.contracts?.length || 0}>
           <table className="tbl w-full">
-            <thead><tr><th>合同名称</th><th>编号</th><th>方向</th><th className="text-right">金额</th><th className="text-right">不含税</th></tr></thead>
+            <thead><tr><th>合同名称</th><th>编号</th><th>方向</th><th className="text-right">最终金额</th><th className="text-right">最终不含税金额</th></tr></thead>
             <tbody>
               {(data.contracts || []).map((c: any) => (
                 <tr key={c.id}>
                   <td className="text-ink-900">{c.name}</td>
                   <td className="tnum text-ink-500">{c.code || '—'}</td>
                   <td><Pill tone={c.direction === 'in' ? 'green' : 'red'} dot>{c.direction === 'in' ? '收入' : '支出'}</Pill></td>
-                  <td className="text-right tnum text-ink-900">¥{fmtMoney(c.amount)}</td>
-                  <td className="text-right tnum text-ink-500">¥{fmtMoney(c.amount_ex_tax)}</td>
+                  <td className="text-right tnum text-ink-900">¥{fmtMoney(c.final_amount ?? c.amount)}</td>
+                  <td className="text-right tnum text-ink-500">¥{fmtMoney(c.final_amount_ex_tax ?? c.amount_ex_tax)}</td>
                 </tr>
               ))}
             </tbody>
@@ -108,7 +108,7 @@ export default function StatementPage() {
         </Section>
 
         {/* 发票明细 */}
-        <Section title="发票明细" count={(data.invoices || []).length}>
+        <Section title="发票明细（不含作废）" count={invOut.length + invIn.length}>
           <table className="tbl w-full">
             <thead><tr><th>发票号码</th><th>销项/进项</th><th>开票日期</th><th className="text-right">价税合计</th></tr></thead>
             <tbody>
