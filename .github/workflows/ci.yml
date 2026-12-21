@@ -47,7 +47,11 @@ jobs:
           docker run --detach --rm --name pms-ci-minio --publish 127.0.0.1:9000:9000 \
             --tmpfs /data:rw,mode=1777 --env MINIO_ROOT_USER=elvpms --env MINIO_ROOT_PASSWORD=pro-test-secret \
             chainguard/minio@sha256:d55f7d1f66811a6c43e045dcbda56809e1d7517af3e873db801970799a4a30b1 server /data
-          curl --fail --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:9000/minio/health/ready
+          # 容器映射端口早于服务就绪，首次探测可能收到连接重置。
+          curl --fail --silent --show-error --max-time 4 --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:9000/minio/health/ready || {
+            docker logs pms-ci-minio
+            exit 1
+          }
       - name: 断线回滚、并发计划、附件和备份还原
         env:
           PG_TEST_URL: postgres://postgres:pms-ci-only@127.0.0.1:5432/postgres
