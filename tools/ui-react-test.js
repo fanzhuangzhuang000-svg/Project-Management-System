@@ -323,15 +323,28 @@ const skipCheck = (name, why) => {
     if (narrow.error) throw new Error(narrow.error.message);
     await wait('window.innerWidth === 390', 5000, '切换到 390px 视口');
     await wait("!!document.querySelector('dialog.nav-drawer')", 5000, '手机菜单');
-    const layout = await ev(`(() => {
-      const main = document.querySelector('main');
-      const balance = document.querySelector('tbody .project-ledger-balance');
-      return main.clientWidth >= 370 && balance && balance.getBoundingClientRect().right <= innerWidth;
-    })()`);
-    check('手机端收起导航后能看到余额', layout);
     await ev("document.querySelector('button[aria-label=打开菜单]').click()");
     check('手机端可以打开菜单', await ev("!!document.querySelector('dialog[open] nav a')"));
-    await ev("document.querySelector('dialog[open]').close()");
+    await ev("document.querySelector('dialog[open] button[aria-label=关闭菜单]').click()");
+    await wait("!document.querySelector('dialog[open]') && !!document.querySelector('tbody .project-ledger-balance')", 5000, '关闭菜单并显示台账');
+    // main 的 clientWidth 会扣除系统滚动条。检查主栏是否铺满视口，并按表格实际可视范围核对余额列。
+    const layout = await ev(`(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const main = document.querySelector('main').getBoundingClientRect();
+      const scroller = document.querySelector('.project-ledger-scroll');
+      const left = scroller.getBoundingClientRect().left + scroller.clientLeft;
+      const balance = scroller.querySelector('tbody .project-ledger-balance').getBoundingClientRect();
+      return {
+        viewport: document.documentElement.clientWidth, main: [main.left, main.right],
+        table: [left, left + scroller.clientWidth], balance: [balance.left, balance.right],
+      };
+    })()`);
+    const { viewport, main, table, balance } = layout;
+    check('手机端收起导航后能看到余额',
+      Math.abs(main[0]) <= 1 && Math.abs(main[1] - viewport) <= 1 &&
+      balance[0] >= Math.max(0, table[0]) && balance[1] > balance[0] && balance[1] <= Math.min(viewport, table[1]),
+      JSON.stringify(layout));
   } catch (e) { check('台账与窄屏导航', false, e.message.slice(0, 90)); }
   finally {
     await send('Emulation.setDeviceMetricsOverride', { width: 1680, height: 1050, deviceScaleFactor: 1, mobile: false });

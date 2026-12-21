@@ -137,10 +137,11 @@ jobs:
       - name: 装机验证（真实安装包）
         run: node tools/verify-installed.js
 
-      - name: 安装/卸载/覆盖安装端到端
-        run: |
-          node tools/verify-installer.js
-          node tools/verify-overwrite.js
+      - name: 安装与卸载端到端
+        run: node tools/verify-installer.js
+
+      - name: 服务运行时覆盖安装
+        run: node tools/verify-overwrite.js
 
       - uses: actions/upload-artifact@v4
         with:
