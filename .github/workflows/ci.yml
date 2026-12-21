@@ -1,8 +1,7 @@
 name: CI
 
 # 每次推送和 PR 都跑。
-# 跑的是 tools/run-all.js --ci：除「需要 PG+MinIO 栈」和「需要先打包」这两项外，
-# 所有套件都必须真跑真绿。跳过的项会在报告里单独列出来（⊘），不计入通过。
+# Windows 跑常规回归、交付包和安装验证。Linux 独立验证 PostgreSQL 与 MinIO。
 #
 # 为什么需要它：这套系统三套环境（Windows 单机 / Docker / Linux 裸装）
 # 之前全靠本机手工验证，改完代码没人拦。而"本机有夹具素材、CI 没有"
@@ -23,6 +22,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  integration:
+    name: PostgreSQL 与 MinIO 集成
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: pms-ci-only
+        ports:
+          - 127.0.0.1:5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+      - name: 启动临时 MinIO
+        run: |
+          docker run --detach --rm --name pms-ci-minio --publish 127.0.0.1:9000:9000 \
+            --tmpfs /data:rw,mode=1777 --env MINIO_ROOT_USER=elvpms --env MINIO_ROOT_PASSWORD=pro-test-secret \
+            chainguard/minio@sha256:d55f7d1f66811a6c43e045dcbda56809e1d7517af3e873db801970799a4a30b1 server /data
+          curl --fail --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:9000/minio/health/ready
+      - name: 断线回滚、并发计划、附件和备份还原
+        env:
+          PG_TEST_URL: postgres://postgres:pms-ci-only@127.0.0.1:5432/postgres
+          PMS_TEST_MINIO_PORT: '9000'
+          PMS_REQUIRE_PG_DUMP: '1'
+          PMS_NO_AUTO_BACKUP: '1'
+        run: |
+          pg_dump --version
+          pg_restore --version
+          node tools/verify-pro-edition.js
+      - name: 清理一次性对象存储
+        if: always()
+        run: docker stop pms-ci-minio || true
+
   test:
     name: 验证（Windows）
     # Windows 是主力交付平台，装机验证、OCR 后端、csc 打包都只在 Windows 成立
