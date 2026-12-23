@@ -193,6 +193,18 @@ async function main () {
     for (const f of backups()) { try { fs.unlinkSync(path.join(BACKUPDIR, f)); } catch { /* 占用中 */ } }
     const backAgain = await waitFor(6000, async () => backups().length > 0);
     check('删掉备份后，运行期会自己补一份（不用重启服务）', backAgain, '备份目录里还是空的');
+    // VACUUM INTO 期间可能短暂出现同名前缀的 journal；它不是另一份备份。
+    // 固定放入旁路文件，避免只能靠 CI 恰好撞上文件消失的瞬间复现。
+    const completed = backups().length;
+    const sidecars = ['.db-journal', '.db-wal', '.db-shm', '.json.tmp']
+      .map(ext => path.join(BACKUPDIR, 'pms_20000101_000000_probe' + ext));
+    try {
+      for (const f of sidecars) fs.writeFileSync(f, 'not a completed backup');
+      check('备份计数忽略 journal / WAL / 临时文件', backups().length === completed,
+        `${completed} → ${backups().length}`);
+    } finally {
+      for (const f of sidecars) fs.unlinkSync(f);
+    }
     const before = backups();
     await sleep(2500);
     const after = backups();
