@@ -101,8 +101,28 @@ function colToIndex (letters) {
   return n - 1;
 }
 
+/** Excel 的值和显示格式是分开保存的。只标记数值单元格，转换单位交给目标字段。 */
+function percentStyles (xml) {
+  const ids = new Set([9, 10]); // Excel 内置 0% 和 0.00%
+  const attr = (s, key) => (new RegExp('\\b' + key + '=["\\x27]([^"\\x27]*)["\\x27]').exec(s) || [])[1];
+  for (const [tag] of xml.matchAll(/<numFmt\b[^>]*>/g)) {
+    const fmt = decodeXml(attr(tag, 'formatCode') || '').replace(/"[^"]*"|\\.|_.|\*./g, '');
+    if (fmt.includes('%')) ids.add(Number(attr(tag, 'numFmtId')));
+  }
+  const cellXfs = (/<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/.exec(xml) || [])[1] || '';
+  const styles = new Set();
+  let i = 0;
+  for (const [tag] of cellXfs.matchAll(/<xf\b[^>]*>/g)) {
+    if (ids.has(Number(attr(tag, 'numFmtId'))) && attr(tag, 'applyNumberFormat') !== '0') styles.add(i);
+    i++;
+  }
+  return styles;
+}
+
 function readXlsx (buf) {
   const entries = readZipEntries(buf);
+  const formats = entries['xl/styles.xml'];
+  const percent = formats ? percentStyles(extractEntry(buf, formats).toString('utf8')) : new Set();
   const shared = [];
   if (entries['xl/sharedStrings.xml']) {
     const xml = extractEntry(buf, entries['xl/sharedStrings.xml']).toString('utf8');
@@ -134,12 +154,15 @@ function readXlsx (buf) {
   const rows = [];
   for (const rm of xml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)) {
     const cells = [];
+    const percentColumns = new Set();
     for (const cm of rm[1].matchAll(/<c([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
       const attrs = cm[1] || '';
       const body = cm[2] || '';
       const ref = /r="([A-Z]+)\d+"/.exec(attrs);
       const idx = ref ? colToIndex(ref[1]) : cells.length;
       const t = (/t="([^"]+)"/.exec(attrs) || [])[1];
+      const style = Number((/\bs="(\d+)"/.exec(attrs) || [])[1] || 0);
+      if ((!t || t === 'n') && percent.has(style)) percentColumns.add(idx);
       let val = '';
       if (t === 's') {
         const vm = /<v>([\s\S]*?)<\/v>/.exec(body);
@@ -154,6 +177,9 @@ function readXlsx (buf) {
       cells[idx] = val;
     }
     const trimmed = cells.map(c => String(c ?? '').trim());
+    if (percentColumns.size) trimmed.percentColumns = percentColumns;
+    const rowNo = Number((/\br="(\d+)"/.exec(rm[0].split('>', 1)[0]) || [])[1]);
+    if (rowNo) trimmed.sourceLine = rowNo;
     if (trimmed.some(c => c !== '')) rows.push(trimmed);
   }
   return rows;

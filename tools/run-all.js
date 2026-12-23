@@ -96,7 +96,7 @@ function installerReadBlocked () {
 const CI_SKIP = new Map([
   // 需要装 PostgreSQL + MinIO 才能跑。CI 的 windows-latest 上没有这套栈，
   // 要补就得在 workflow 里起 service container，属于另开一条集成流水线的事。
-  ['verify-pro-edition.js', '需要真实 PostgreSQL + MinIO 栈（CI 未起服务）'],
+  ...(!process.env.PG_TEST_URL ? [['verify-pro-edition.js', '当前任务未配置 PG_TEST_URL，专业版单独验证']] : []),
   // verify-installed.js 原来也在这里，理由是"CI 里 run-all 跑的时候还没打包"。
   // 现在它已从第 3 步挪到第 6 步（打完包之后），跳不跳由"有没有比源码新的包"
   // 决定，不再需要按环境写死。CI 自己的打包在 run-all 之后，所以那边仍然走
@@ -249,6 +249,7 @@ const CI = process.argv.includes('--ci') || process.env.PMS_CI === '1';
     // 闰日合同的质保金到期日溢出到 3 月 1 号、发票自动挂账方向反了。
     // 这类问题不报错、不崩溃，单看任何一个页面都挑不出毛病。
     ['口径一致性与原子性', 'consistency-test.js'],
+    ['台账与回收站回归', 'ledger-test.js'],
     // 首次启动的 .env 初始化：只有「全新数据目录 + 全新进程」才压得到，
     // 所以这套自己起服务（不连共享实例）。起源是实测故障 —— 全新库设了
     // PMS_ADMIN_PASSWORD，管理员口令却还是公开的 admin123。

@@ -37,7 +37,7 @@ const DIALECT = 'postgres';
 //   · 客户机器上不一定装了 postgresql-client
 // 所以这里做三件事：找得到就用、找不到就退回 JSON 兜底、把实际格式如实报出去。
 
-const PG_DUMP_CANDIDATES = ['pg_dump', 'pg_dump.exe'];
+const PG_DUMP_CANDIDATES = [process.platform === 'win32' ? 'pg_dump.exe' : 'pg_dump'];
 
 /** 找 pg_dump 可执行文件（跨平台，PATH 里找不到就翻常见安装目录） */
 function whichPgDump () {
@@ -79,22 +79,26 @@ function whichPgDump () {
  */
 function pgDumpTo (url, destPath) {
   const found = whichPgDump();
-  if (!found.available) {
-    // 找不到 pg_dump 就退回 JSON，**但要如实标记**，不能让用户以为备份了结构
-    return { ok: true, path: destPath, format: 'pg-json', bin: null };
-  }
+  if (!found.available) throw new Error('未安装 pg_dump');
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const r = spawnSync(found.bin, ['-Fc', '--no-owner', '--no-privileges', '-f', destPath, url], {
-    encoding: 'utf8',
-    timeout: 30 * 60 * 1000,
-    windowsHide: true,
-  });
-  if (r.error) throw new Error('pg_dump 执行失败：' + r.error.message);
-  if (r.status !== 0) {
-    throw new Error('pg_dump 退出码 ' + r.status + '：' + String(r.stderr || '').trim().slice(0, 400));
-  }
-  if (!fs.existsSync(destPath) || fs.statSync(destPath).size === 0) {
-    throw new Error('pg_dump 执行完但没有产出文件');
+  // 未完成的文件不能进入可还原清单。
+  const partial = destPath + '.' + process.pid + '.partial';
+  try {
+    const r = spawnSync(found.bin, ['-Fc', '--no-owner', '--no-privileges', '-f', partial, url], {
+      encoding: 'utf8',
+      timeout: 30 * 60 * 1000,
+      windowsHide: true,
+    });
+    if (r.error) throw new Error('pg_dump 执行失败：' + r.error.message);
+    if (r.status !== 0) {
+      throw new Error('pg_dump 退出码 ' + r.status + '：' + String(r.stderr || '').trim().slice(0, 400));
+    }
+    if (!fs.existsSync(partial) || fs.statSync(partial).size === 0) {
+      throw new Error('pg_dump 执行完但没有产出文件');
+    }
+    fs.renameSync(partial, destPath);
+  } finally {
+    try { fs.unlinkSync(partial); } catch { /* 已完成或未产出 */ }
   }
   return { ok: true, path: destPath, format: 'pg_dump-Fc', bin: found.bin };
 }
@@ -125,7 +129,13 @@ function jsonFallbackDump (call, destPath) {
   const dump = { __format: 'elv-pms-pg-json', __at: new Date().toISOString(), tables: {} };
   for (const t of tables) dump.tables[t] = call({ kind: 'query', sql: `SELECT * FROM "${t}"` }).rows;
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  fs.writeFileSync(destPath, JSON.stringify(dump));
+  const partial = destPath + '.' + process.pid + '.partial';
+  try {
+    fs.writeFileSync(partial, JSON.stringify(dump));
+    fs.renameSync(partial, destPath);
+  } finally {
+    try { fs.unlinkSync(partial); } catch { /* 已完成或未产出 */ }
+  }
   return { ok: true, path: destPath, format: 'pg-json', bin: null };
 }
 
@@ -303,36 +313,43 @@ async function ensureBackend () {
   return connecting;
 }
 
-/** 连接类错误（PG 断线、网络抖动、服务重启）—— 这些值得重试一次 */
-function isConnError (e) {
-  const m = String((e && e.message) || e || '');
-  return /terminated|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|Connection closed|connect|closed the connection|server closed/i.test(m);
-}
-
-const sleep = (ms) => { const sab = new SharedArrayBuffer(4); Atomics.wait(new Int32Array(sab), 0, 0, ms); };
-
+// 事务内只能使用执行 BEGIN 的连接。重启后的 worker 也没有这条连接。
 async function handle (m) {
-  if (m.kind === 'close') { const b = await ensureBackend(); await b.end(); backend = null; connecting = null; return {} }
-  // 重试一次：worker 侧如果刚好在重连，第一条请求不该替这次抖动背锅。
-  for (let attempt = 0; ; attempt++) {
-    const b = await ensureBackend();
-    try {
-      if (m.kind === 'exec') { await b.exec(m.sql); return {} }
-      const res = await b.query({ text: m.sql, values: m.params || [] });
-      return {
-        rows: res.rows,
-        changes: typeof res.rowCount === 'number' ? res.rowCount : (res.affectedRows || 0),
-        lastInsertRowid: m.wantId ? (res.rows[0] || {}).id : undefined,
-      };
-    } catch (e) {
-      if (attempt === 0 && isConnError(e)) {
-        console.error('[PG] 查询因连接问题失败，重连后重试一次：' + (e && e.message));
-        if (backend && backend.client === b.client) { backend = null; connecting = null; }
-        sleep(400);
-        continue;
+  if (m.kind === 'close') {
+    if (backend) await backend.end();
+    backend = null; connecting = null;
+    return {};
+  }
+  if (m.inTransaction && !backend) {
+    if (m.command === 'ROLLBACK') return {};
+    throw new Error('事务连接已断开，本次操作已中止，请回滚后核对数据');
+  }
+  const b = m.inTransaction ? backend : await ensureBackend();
+  try {
+    if (m.kind === 'exec') {
+      const result = await b.exec(m.sql);
+      // PG 对已失败事务的 COMMIT 可能正常返回 ROLLBACK。
+      if (m.command === 'COMMIT' && result && result.command === 'ROLLBACK') {
+        throw new Error('事务已回滚，未提交任何更改');
       }
-      throw e;
+      return {};
     }
+    const res = await b.query({ text: m.sql, values: m.params || [] });
+    return {
+      rows: res.rows,
+      changes: typeof res.rowCount === 'number' ? res.rowCount : (res.affectedRows || 0),
+      lastInsertRowid: m.wantId ? (res.rows[0] || {}).id : undefined,
+    };
+  } catch (e) {
+    // 断线时服务器可能已经执行了写入。只允许后续独立请求重连，绝不重放本条语句。
+    if (b.client && (backend !== b || /^(08|57P0[123]|ECONN|EPIPE|ETIMEDOUT)/.test(e.code || '') ||
+        /connection (terminated|closed)|server closed the connection/i.test(e.message || ''))) {
+      if (backend === b) { backend = null; connecting = null; }
+      b.end().catch(() => {});
+      const reason = m.inTransaction && m.command !== 'COMMIT' ? '事务已中止' : '操作结果未知，请先核对数据';
+      throw new Error('数据库连接中断，' + reason + '：' + e.message);
+    }
+    throw e;
   }
 }
 
@@ -388,6 +405,7 @@ function open (opts = {}) {
   let seq = 0;
   let closed = false;
   let workerError = null;
+  let inTransaction = false;
   let port1 = null;
   let worker = null;
 
@@ -401,57 +419,48 @@ function open (opts = {}) {
       transferList: [port2],
     });
     worker.unref?.();
-    worker.on('error', (e) => { workerError = e; });
-    worker.on('exit', () => { /* 主线程退出时正常结束 */ });
+    const current = worker;
+    worker.on('error', (e) => { if (current === worker) workerError = e; });
+    worker.on('exit', () => {
+      if (current === worker && !closed) workerError ||= new Error('数据库 worker 已退出');
+    });
   }
 
   spawnWorker();
 
-  /** worker 挂掉后重新拉起；返回是否恢复成功 */
-  function respawn () {
-    if (closed) return false;
-    try { if (worker) worker.terminate(); } catch { /* 忽略 */ }
+  function discardWorker () {
+    port1?.close();
+    worker?.terminate().catch(() => {});
+    worker = null;
     workerError = null;
-    try { spawnWorker(); return true; } catch { return false; }
   }
 
-  /**
-   * 同步调用：把异步查询变成本次调用内阻塞等待
-   *
-   * worker 意外挂掉时自动重建并重试一次。之前这里是直接抛
-   * 「数据库 worker 已挂」，而且这个状态一旦设上就**永远不会清掉**——
-   * 一次网络抖动或一次 PG 短暂重启，就让整个系统再也不能用数据库，
-   * 只有重启服务进程才能恢复。云上部署时这是不可接受的。
-   */
-  function call (msg, timeoutMs = 60000, retryOnce = true) {
+  // 同步桥只派发一次。超时即丢弃整条通道，防止迟到的结果被当作下一次调用的回复。
+  function call (msg, timeoutMs = 60000) {
     if (closed) throw new Error('数据库连接已关闭');
-    if (workerError) {
-      if (!retryOnce || !respawn()) throw new Error('数据库 worker 已挂：' + workerError.message);
-    }
+    if (workerError) discardWorker();
+    if (!worker) spawnWorker();
     const id = ++seq;
+    const command = msg.kind === 'exec' ? String(msg.sql).trim().replace(/;$/, '').toUpperCase() : '';
     const sab = new SharedArrayBuffer(4);
     const i32 = new Int32Array(sab);
+    let out;
     try {
-      port1.postMessage({ ...msg, id, sab });
+      port1.postMessage({ ...msg, id, sab, inTransaction, command });
+      if (Atomics.wait(i32, 0, 0, timeoutMs) === 'timed-out') {
+        throw new Error(`数据库查询超时（${timeoutMs}ms），操作结果未知，请核对数据`);
+      }
+      out = receiveMessageOnPort(port1)?.message;
+      if (out?.id !== id) throw new Error('数据库响应不匹配，操作结果未知，请核对数据');
     } catch (e) {
-      if (retryOnce && respawn()) return call(msg, timeoutMs, false);
+      discardWorker();
       throw e;
+    } finally {
+      if (command === 'ROLLBACK') inTransaction = false;
     }
-    const r = Atomics.wait(i32, 0, 0, timeoutMs);
-    if (r === 'timed-out') {
-      // 超时后 worker 可能还活着也可能死了，等它一会儿再看
-      if (workerError && retryOnce && respawn()) return call(msg, timeoutMs, false);
-      throw new Error(`数据库查询超时（${timeoutMs}ms）：${String(msg.sql).slice(0, 80)}`);
-    }
-    let m;
-    // Atomics 唤醒后消息应该已经躺在端口队列里，取出来即可
-    while ((m = receiveMessageOnPort(port1)) === undefined) { /* 自旋 */ }
-    const out = m.message;
-    if (!out.ok) {
-      // worker 是因为未捕获异常挂的 → 重建后再试一次
-      if (retryOnce && workerError && respawn()) return call(msg, timeoutMs, false);
-      throw new Error(out.error);
-    }
+    if (!out.ok) throw new Error(out.error);
+    if (command === 'BEGIN') inTransaction = true;
+    if (command === 'COMMIT') inTransaction = false;
     return out;
   }
 
@@ -564,7 +573,13 @@ function open (opts = {}) {
       const text = /^\s*CREATE\s+/i.test(sql) ? ddl(sql) : functions(sql);
       call({ kind: 'exec', sql: text });
     },
-    close: () => { try { closed = true; call({ kind: 'close' }, 5000) } catch { /* 忽略 */ } try { worker.terminate() } catch { /* 忽略 */ } },
+    close: () => {
+      if (closed) return;
+      try { if (worker && !workerError) call({ kind: 'close' }, 5000); } finally {
+        closed = true;
+        discardWorker();
+      }
+    },
 
     /** PG 没有 WAL checkpoint，空操作（PG 自己会做 checkpoint） */
     checkpoint () { return { ok: true, note: 'PostgreSQL 由服务端自动 checkpoint，无需手动处理' } },

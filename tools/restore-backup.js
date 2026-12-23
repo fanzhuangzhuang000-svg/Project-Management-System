@@ -2,7 +2,7 @@
 /**
  * 从备份还原： node tools/restore-backup.js [备份文件名]
  *
- * 不传文件名就用最新一份。
+ * 不传文件名就用最新的普通备份。还原前副本须显式指定。
  *
  * ── 为什么单独做成命令行工具，不做界面按钮 ──
  * 还原要覆盖正在被服务的那个数据库文件。服务在跑的时候还原，等于
@@ -46,17 +46,9 @@ function die (msg, code = 1) {
  *      · 服务一起来就把 WAL 回放进去 —— 用户看到"还原成功"，数据却回到还原前
  *    更糟的是：服务在跑时替换库文件，等于两个进程同时写一份数据。
  *
- * 三重判据，任一命中就算"有人在用"：
- *   ① 本系统的 HTTP 还活着，而且它读的正是这个库（比对 dbId，不比端口号猜）
- *      —— 端口按常见顺序试：PMS_PORT / 8787 / 8899 / 8790
- *   ② 文件改不了名 —— Windows 上只要还有进程开着它，rename 就 EBUSY。
- *      （Linux 的 rename 对已打开的文件也成功，所以这条只对 Windows 有效，
- *        单机版就是 Windows；Linux 那边靠 ① 和 ③）
- *   ③ SQLite 拿不到排他锁 —— WAL 模式下其它连接空闲时也能拿到，
- *      所以它只能作为补充；真正兜底的是"删不掉就别继续"（见下面的 failed 分支）。
- *
- * 必须整体放进**子进程**：本进程 require('db.js') 已经开着这个库，
- * 自己跟自己抢锁/改名永远是失败。
+ * 检查应用实例和 SQLite 写锁。不能为探测占用而先改名原文件，
+ * 否则探测程序意外退出时，原路径可能已经不存在。
+ * 子进程独立探测 HTTP 和写锁，探测超时不能直接判为可替换。
  */
 function dbBusyState (file) {
   if (!fs.existsSync(file)) return 'free';       // 还没有库，第一次还原，无需判断
@@ -80,10 +72,7 @@ function dbBusyState (file) {
           if (j && j.dbId === wantId) { process.stdout.write('busy:服务正在 ' + p + ' 端口上跑着'); return; }
         } catch { /* 这个端口没有 */ }
       }
-      // Windows：还有进程开着它，改名就会 EBUSY
-      const tmp = file + '.lockprobe';
-      try { fs.renameSync(file, tmp); fs.renameSync(tmp, file); }
-      catch (e) { process.stdout.write('busy:文件被占用（' + (e.code || e.message) + '）'); return; }
+
       // SQLite 排他锁
       try {
         const d = new DatabaseSync(file);
@@ -91,6 +80,7 @@ function dbBusyState (file) {
         d.exec('BEGIN EXCLUSIVE'); d.exec('ROLLBACK'); d.close();
       } catch (e) {
         if (/locked|busy/i.test(String(e.message))) { process.stdout.write('busy:数据库写锁被别人拿着'); return; }
+        process.stdout.write('err:' + e.message); return;
       }
       process.stdout.write('free');
     })();
@@ -146,8 +136,9 @@ if (!list.length) die('备份目录里一份备份都没有：' + bk.BACKUP_DIR)
 
 const chosen = arg
   ? list.find(b => b.name === arg || b.name.endsWith(arg))
-  : list[0];
+  : list.find(b => !b.safety);
 
+if (!chosen && !arg) die('只有还原前副本，请明确指定文件名：' + list[0].name);
 if (!chosen) {
   die('找不到备份：' + arg + '\n  可用：\n' + list.slice(0, 10).map(b => '    ' + b.name).join('\n'));
 }
@@ -159,25 +150,28 @@ console.log('  文件：' + src);
 console.log('  大小：' + size + ' KB');
 console.log('  ⚠ 这会覆盖当前数据库。系统请先停止服务。');
 
-// 还原前先给「当前」数据做一份保险：还原错了还能退回来
-const safety = path.join(bk.BACKUP_DIR, `pms_${bk.stamp()}_before-restore.db`);
-try {
-  dbf.backupTo(safety);
-  console.log('  已先把当前数据另存为 ' + path.basename(safety) + '（还原出问题可退回）');
-} catch (e) {
-  console.log('  ⚠ 当前数据另存失败（不影响还原）：' + e.message);
+// 还原前副本也要能被本工具选中。避免同一秒再次操作覆盖上次的副本。
+function createSafetyBackup () {
+  if (dbf.dialect === 'sqlite' && !dbf.DB_EXISTED) return;
+  const prefix = path.join(bk.BACKUP_DIR, `pms_${bk.stamp()}_before-restore`);
+  const ext = /^pglite:/i.test(dbf.DB_URL) ? '.tar.gz' : '.db';
+  let safety = prefix + ext;
+  for (let i = 1; fs.existsSync(safety); i++) safety = prefix + '-' + i + ext;
+  try {
+    const out = dbf.backupTo(safety) || {};
+    if (out.degraded) throw new Error('当前仅能导出数据，缺少完整结构备份');
+    const actual = out.path || safety;
+    if (!fs.statSync(actual).size) throw new Error('备份为空');
+    if (dbf.dialect === 'sqlite') {
+      const verify = checkSqliteBackup(actual);
+      if (!verify.ok) throw new Error(verify.error);
+    }
+    console.log('  已先把当前数据另存为 ' + path.basename(actual) + '（还原出问题可退回）');
+  } catch (e) {
+    die('还原前副本创建失败，已中止：' + e.message);
+  }
 }
 
-/**
- * 关掉本进程自己的数据库连接 —— 这一步不能省。
- *
- * require('../db.js') 一加载就开了一个连接（上面做安全备份也用它）。
- * Windows 上只要还有句柄开着这个文件，**改名和删除都会 EBUSY**：
- *   · 不关的话，占用探测会把自己当成"别的进程在用"，永远拒绝还原；
- *   · 更早的版本更糟：unlink 失败被空 catch 吞掉，文件没删掉就往下走，
- *     旧的 -wal 留着，服务一起来就把还原前的数据回放回来。
- */
-try { dbf.closeDb(); } catch { /* 没有连接也无所谓 */ }
 
 function which (bin) {
   const c = process.platform === 'win32' ? 'where' : 'which';
@@ -197,6 +191,7 @@ function kindOf (file) {
     fs.readSync(fd, buf, 0, 5, 0);
     fs.closeSync(fd);
     if (buf.toString('latin1') === 'PGDMP') return 'pgdump';
+    if (buf[0] === 0x1f && buf[1] === 0x8b) return 'pglite'; // 兼容旧版 .db 后缀的目录快照
   } catch { /* 忽略 */ }
   return 'sqlite';
 }
@@ -220,19 +215,17 @@ if (kind === 'sqlite') {
    * 而且**一个字节都不动**。
    */
   const chk = checkSqliteBackup(src);
-  if (!chk.ok && !force) {
+  if (!chk.ok) {
     die('这份备份用不了，已中止（当前数据一个字节都没动）：\n    ' + chk.error + '\n\n'
       + '  文件：' + src + '\n'
       + '  常见原因：拷贝过程中断了、网盘同步没同步完、文件被截断。\n'
       + '  换一份更早的备份试试（不加参数默认用最新一份，也可以指定文件名）：\n'
-      + '    node tools/restore-backup.js pms_20261007_031700.db\n'
-      + '  确实要强行覆盖（不建议）：加 --force');
+      + '    node tools/restore-backup.js pms_20261007_031700.db');
   }
-  if (!chk.ok) console.log('  ⚠ 备份完整性检查没通过（--force 强行继续）：' + chk.error);
-  else console.log('  备份检查通过：' + chk.summary);
+  console.log('  备份检查通过：' + chk.summary);
   // 动手之前先确认没人占着这个库（详见 dbBusyState 的注释）
   const busy = dbBusyState(dbf.DB_FILE);
-  if (busy.startsWith('busy') && !force) {
+  if (busy.startsWith('busy')) {
     die('还有进程（很可能是本系统自己）正占着这个数据库：\n'
       + '    ' + dbf.DB_FILE + '\n'
       + '  探测结果：' + busy.replace(/^busy:?/, '') + '\n\n'
@@ -240,25 +233,43 @@ if (kind === 'sqlite') {
       + '  等两三秒让文件句柄释放，再重跑本命令。\n\n'
       + '  为什么不能直接覆盖：服务在跑时替换库文件，两个进程会同时写一份数据；\n'
       + '  更常见的是 -wal 文件删不掉，服务一启动就把还原前的数据回放回来 ——\n'
-      + '  你会看到"还原成功"，但数据还是还原前的。\n\n'
-      + '  确认服务确实已停、只是探测不准（极少数情况）：加 --force 重跑。');
+      + '  你会看到"还原成功"，但数据还是还原前的。');
   }
-  if (busy.startsWith('err:')) {
-    console.log('  ⚠ 检测占用时出问题（' + busy.slice(4, 80) + '），照常继续。');
+  if (busy.startsWith('err:') && !force) {
+    die('无法确认数据库是否空闲，已中止。请确认服务已停后重试：' + busy.slice(4, 160));
   }
-  // 删掉旧文件时**不能静默失败**：删不掉 -wal 是上面那个"还原无效"的直接成因
-  const failed = [];
-  for (const suffix of ['', '-wal', '-shm']) {
-    const f = dbf.DB_FILE + suffix;
-    if (!fs.existsSync(f)) continue;
-    try { fs.unlinkSync(f); } catch (e) { failed.push(path.basename(f) + '（' + (e.code || e.message) + '）'); }
+  createSafetyBackup();
+  dbf.closeDb(); // Windows 上文件替换前必须释放本进程持有的句柄。
+  // 先将候选文件完整复制到同一文件系统，并验证即将替换的实际字节。
+  // 移动旧库的 sidecar 时出错就按逆序回滚。主文件最后以同目录 rename 原子替换。
+  const target = dbf.DB_FILE;
+  const staged = target + '.restore-' + process.pid + '-' + Date.now();
+  const moved = [];
+  try {
+    fs.copyFileSync(src, staged, fs.constants.COPYFILE_EXCL);
+    const fd = fs.openSync(staged, 'r+');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    const verified = checkSqliteBackup(staged);
+    if (!verified.ok) throw new Error(verified.error);
+    for (const suffix of ['-shm', '-wal', '-journal']) {
+      const old = target + suffix;
+      if (fs.existsSync(old)) {
+        fs.renameSync(old, staged + suffix);
+        moved.push([old, staged + suffix]);
+      }
+    }
+    fs.renameSync(staged, target);
+  } catch (e) {
+    const errors = [e.message];
+    for (const [old, saved] of moved.reverse()) {
+      try { fs.renameSync(saved, old); } catch (err) { errors.push(err.message); }
+    }
+    try { fs.unlinkSync(staged); } catch { /* 复制阶段可能尚未创建文件 */ }
+    die('还原已中止，原数据库未替换：' + errors.join(' / '));
   }
-  if (failed.length) {
-    die('这些文件删不掉，还原已中止：\n    ' + failed.join('\n    ')
-      + '\n\n  说明还有进程占着数据库。先彻底停掉服务再重试。\n'
-      + '  （如果继续，旧的 -wal 会被回放，你看到的是还原前的数据）');
+  for (const [, saved] of moved) {
+    try { fs.unlinkSync(saved); } catch (e) { console.warn('  旧辅助文件待清理：' + e.message); }
   }
-  fs.copyFileSync(src, dbf.DB_FILE);
   console.log('  ✓ 已还原到 ' + dbf.DB_FILE);
   console.log('    现在可以启动服务了。\n');
   process.exit(0);
@@ -275,7 +286,9 @@ if (kind === 'pgdump') {
   if (!dbf.DB_URL) {
     die('读不到数据库连接串（DB_URL 为空）。请在服务用的环境里执行本工具，别只跑裸 node。');
   }
-  const args = ['--clean', '--if-exists', '-d', dbf.DB_URL, src];
+  createSafetyBackup();
+  dbf.closeDb();
+  const args = ['--single-transaction', '--exit-on-error', '--clean', '--if-exists', '-d', dbf.DB_URL, src];
   const r = spawnSync(pgRestore, args, { encoding: 'utf8', timeout: 60 * 60 * 1000, windowsHide: true });
   if (r.error) die('pg_restore 执行失败：' + r.error.message);
   if (r.status !== 0) {
@@ -288,21 +301,32 @@ if (kind === 'pgdump') {
 }
 
 if (kind === 'pglite') {
-  const dir = String(dbf.DB_URL).replace(/^pglite:\/\//i, '');
+  const dir = path.resolve(String(dbf.DB_URL).replace(/^pglite:\/\//i, '') || path.join(__dirname, '..', 'data', 'pgdata'));
   if (dbf.dialect !== 'postgres' || !/^pglite:/i.test(String(dbf.DB_URL))) {
     die('这是 PGlite 快照，当前系统不是 PGlite 模式。');
   }
-  // 先把现有目录挪走而不是直接删：解压出问题还能换回来
-  const aside = dir + '.before-restore-' + Date.now();
-  try { fs.renameSync(dir, aside); } catch { /* 目录本来就不存在 */ }
-  fs.mkdirSync(dir, { recursive: true });
+  // 只操作本次创建的候选目录。解压或检查失败时不移动现有目录。
+  const staged = fs.mkdtempSync(dir + '.restore-');
+  const aside = staged + '.original';
   const tar = process.platform === 'win32' ? 'tar.exe' : 'tar';
-  const r = spawnSync(tar, ['-xzf', src, '-C', dir], { encoding: 'utf8', timeout: 60 * 60 * 1000, windowsHide: true });
-  if (r.error || r.status !== 0) {
-    console.error(String(r.stderr || '').slice(-1000));
-    try { fs.rmSync(dir, { recursive: true, force: true }); fs.renameSync(aside, dir); } catch { /* 忽略 */ }
-    die('解压失败，已把原数据目录换回来了');
+  const r = spawnSync(tar, ['-xzf', src, '-C', staged], { encoding: 'utf8', timeout: 60 * 60 * 1000, windowsHide: true });
+  if (r.error || r.status !== 0 || !fs.existsSync(path.join(staged, 'PG_VERSION')) ||
+      !fs.existsSync(path.join(staged, 'global', 'pg_control'))) {
+    die('解压或目录检查失败，原数据未替换。请检查临时目录 ' + staged);
   }
+  createSafetyBackup();
+  dbf.closeDb();
+  let moved = false;
+  try {
+    if (fs.existsSync(dir)) { fs.renameSync(dir, aside); moved = true; }
+    fs.renameSync(staged, dir);
+  } catch (e) {
+    if (moved) {
+      try { fs.renameSync(aside, dir); } catch { die('原目录保存在 ' + aside + '，请先将它移回 ' + dir); }
+    }
+    die('还原失败，原数据未替换：' + e.message);
+  }
+  if (moved) console.log('  原始目录保留在 ' + aside);
   console.log('  ✓ 已还原 PGlite 数据目录：' + dir);
   console.log('    现在可以启动服务了。\n');
   process.exit(0);

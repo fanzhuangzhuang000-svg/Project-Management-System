@@ -372,9 +372,19 @@ function applyDerived (table, row, provided = new Set()) {
 const MONEY_MAX = 1e12;
 const NUMBER_MAX = 1e9;
 
+// 作废票仍保留在原始台账中，但不参与开票金额、未收付或逐笔挂账。
+const voidStates = ['已作废', '作废'];
+function activeInvoice (alias = '') {
+  return `COALESCE(${alias}status, '') NOT IN ('${voidStates.join("','")}')`;
+}
+
 function validate (table, row) {
   const def = TABLES[table];
   const errs = [];
+  if (table === 'payments' && row.invoice_id) {
+    const inv = db.prepare('SELECT status FROM invoices WHERE id = ?' + tw('', true)).get(row.invoice_id);
+    if (inv && voidStates.includes(inv.status)) errs.push('这张发票已作废，请解除关联或改选有效发票');
+  }
   for (const f of def.fields) {
     if (f.virtual) continue;
     const v = row[f.name];
@@ -455,8 +465,9 @@ if (tCond) where.push(tCond);
   }
 
   // 只取指定的若干条（列表页"导出所选"用）
-  if (opts.ids) {
-    const arr = String(opts.ids).split(',').map(x => parseInt(x, 10)).filter(n => Number.isFinite(n) && n > 0);
+  if (opts.ids !== undefined) {
+    const arr = [...new Set(String(opts.ids).split(',').filter(x => /^\d+$/.test(x)).map(Number).filter(n => Number.isSafeInteger(n) && n > 0))];
+    if (!arr.length) where.push('1 = 0');
     if (arr.length) {
       where.push(`t.id IN (${arr.map(() => '?').join(',')})`);
       params.push(...arr);
@@ -464,7 +475,7 @@ if (tCond) where.push(tCond);
   }
 
   for (const f of def.fields) {
-    if (f.type !== 'select' && f.type !== 'ref' && f.type !== 'multi') continue;
+    if (f.virtual || (f.type !== 'select' && f.type !== 'ref' && f.type !== 'multi')) continue;
     const v = opts[f.name];
     if (v === undefined || v === null || v === '' || v === 'all') continue;
     if (f.type === 'multi') {
@@ -491,70 +502,68 @@ if (tCond) where.push(tCond);
   const offset = opts.offset ? Math.max(0, parseInt(opts.offset, 10)) : 0;
   const pageSQL = limit ? ` LIMIT ${limit} OFFSET ${offset}` : '';
 
-  const rows = db.prepare(`SELECT ${cols.join(', ')} FROM ${from} ${whereSQL} ${orderSQL}${pageSQL}`).all(...params);
-
-  // ---------- 装饰「当前页」这几行 ----------
-  // 走统一的批量入口：装饰函数内部是整表聚合，逐行调用会退化成 N+1。
-  decorateBatch(table, rows);
-
-  // ---------- 合计 ----------
-  // 合计的口径是「当前筛选条件下的全部记录」，不是只有本页 —— 界面上也这么标注。
-  const moneyFields = def.fields.filter(f => f.type === 'money');
+  const moneyFields = def.fields.filter(f => f.type === 'money' && !f.quick);
   const sums = {};
-  if (moneyFields.length) {
-    if (limit && total > rows.length) {
-      // 分页时：真实列用 SQL 直接 SUM；虚拟列（projects 的金额列）需要全量算一次
-      //
-      // ⚠️ 这里存的是**列名字符串**，不是字段对象 —— 所以下面一律用 `name`，
-      // 不能再写 `f.name`。曾经写成 `for (const f of virtuals) sums[f.name]`，
-      // 字符串的 .name 是 undefined，结果所有虚拟列（已收付/未收付/变更额/
-      // 项目合同额…）的页脚合计**全部丢失**，返回里还多了一个 "undefined": 0。
-      const virtualNames = moneyFields.filter(f => f.virtual).map(f => f.name);
-      const realFields = moneyFields.filter(f => !f.virtual);
-      const alias = (n) => `${table === 'contracts' ? 't.' : 't.'}${n}`;
-
-      if (realFields.length) {
-        const sql = realFields
-          .map(f => `COALESCE(SUM(${alias(f.name)}),0) AS "${f.name}"`)
-          .join(', ');
-        const r = db.prepare(`SELECT ${sql} FROM ${from} ${whereSQL}`).get(...params) || {};
-        for (const f of realFields) sums[f.name] = round2(r[f.name] || 0);
-      }
-
-      // 虚拟金额列：合同表是 变更额/最终金额，其余表按项目汇总一次即可
-      if (virtualNames.length) {
-        if (table === 'projects') {
-          const ids = db.prepare(`SELECT t.id AS id FROM ${from} ${whereSQL}`).all(...params).map(r => r.id);
-          const map = projectStatsMany(ids);
-          for (const name of virtualNames) {
-            sums[name] = round2(ids.reduce((s, id) => s + num((map[id] || {})[name]), 0));
-          }
-        } else {
-          // 其它表的虚拟金额列：把筛选结果整体取出来，**一次**批量装饰后求和。
-          //
-          // 以前这里写的是 `ids.map(id => getRow(table, id))`，而 getRow 每取一行
-          // 都会重跑一遍整表聚合（发票→payments 全表 GROUP BY，计划→全表冲抵）。
-          // 8000 张发票 × 3 万笔收付款 ≈ 2.4 亿行，实测 41 秒；
-          // 计划表 1.2 万节点 × 4.2 万行更是直接跑不完（>90 秒超时）。
-          // 现在固定为「一次全表聚合 + 内存求和」，耗时与行数无关。
-          const light = db.prepare(`SELECT ${cols.join(', ')} FROM ${from} ${whereSQL}`).all(...params);
-          decorateBatch(table, light);
-          for (const name of virtualNames) sums[name] = round2(light.reduce((s, r) => s + num(r[name]), 0));
-        }
-      }
-    } else {
-      // 没有分页（导出、或一页装得下）：直接对已取到的行求和
-      for (const f of moneyFields) sums[f.name] = round2(rows.reduce((s, r) => s + num(r[f.name]), 0));
+  const selected = def.fields.find(f => f.name === opts.sort && f.list && f.virtual);
+  const query = `SELECT ${cols.join(', ')} FROM ${from} ${whereSQL}`;
+  const page = list => limit ? list.slice(offset, offset + limit) : list;
+  const byValue = (a, b) => {
+    const x = a[opts.sort], y = b[opts.sort];
+    const cmp = x === y ? 0 : x < y ? -1 : 1;
+    return (dir === 'ASC' ? cmp : -cmp) || b.id - a.id;
+  };
+  function sumRows (items) {
+    for (const f of moneyFields) {
+      sums[f.name] = round2(items.reduce((s, r) => s + (r.voided ? 0 : num(r[f.name])), 0));
     }
   }
 
+  let rows;
+  if (table === 'projects') {
+    // 全部符合筛选的统计只做一次。按金额排序先排 ID，再取本页宽行。
+    const ids = db.prepare(`SELECT t.id FROM ${from} ${whereSQL}`).all(...params).map(r => r.id);
+    const stats = projectStatsMany(ids);
+    sumRows(Object.values(stats));
+    if (selected) {
+      ids.sort((a, b) => byValue({ id: a, [opts.sort]: stats[a][opts.sort] }, { id: b, [opts.sort]: stats[b][opts.sort] }));
+      const visible = page(ids);
+      const positions = new Map(visible.map((id, i) => [id, i]));
+      rows = visible.length ? db.prepare(`${query} ${whereSQL ? 'AND' : 'WHERE'} t.id IN (${visible.map(() => '?').join(',')})`)
+        .all(...params, ...visible).sort((a, b) => positions.get(a.id) - positions.get(b.id)) : [];
+    } else {
+      rows = db.prepare(`${query} ${orderSQL}${pageSQL}`).all(...params);
+    }
+    for (const r of rows) Object.assign(r, stats[r.id]);
+  } else if (selected || (limit && total > limit && moneyFields.some(f => f.virtual))) {
+    // 合同、计划、发票的虚拟合计需要对全部匹配行计算，每张表只做一次。
+    const all = db.prepare(`${query} ${selected ? '' : orderSQL}`).all(...params);
+    decorateBatch(table, all);
+    sumRows(all);
+    if (selected) all.sort(byValue);
+    rows = page(all);
+  } else {
+    rows = db.prepare(`${query} ${orderSQL}${pageSQL}`).all(...params);
+    decorateBatch(table, rows);
+    if (moneyFields.length && limit && total > rows.length) {
+      const sql = moneyFields.map(f => `COALESCE(SUM(t.${f.name}),0) AS "${f.name}"`).join(', ');
+      const totals = db.prepare(`SELECT ${sql} FROM ${from} ${whereSQL}`).get(...params);
+      for (const f of moneyFields) sums[f.name] = round2(totals[f.name]);
+    } else {
+      sumRows(rows);
+    }
+  }
   return { rows, total, sums };
 }
 
-function getRow (table, id) {
+function readRow (table, id) {
   const { cols, from } = selectSQL(table);
   // 单条也要隔离：否则知道 id 就能跨租户读别人的数据
   const tCondG = tenantCtx.scope("t.");   const row = db.prepare(`SELECT ${cols.join(', ')} FROM ${from} WHERE t.id = ?` + (tCondG ? ` AND ${tCondG}` : '')).get(parseInt(id, 10)) || null;
+  return row;
+}
+
+function getRow (table, id) {
+  const row = readRow(table, id);
   if (!row) return null;
   // 单条也要带上虚拟列，否则详情/编辑拿到的数据和列表里对不上。
   // 同样走批量入口（传一个元素的数组），保证和列表口径一致。
@@ -582,8 +591,15 @@ function refOptions () {
   for (const t of TABLE_ORDER) {
     if (!need.has(t)) continue;
     const def = TABLES[t];
-    const rows = db.prepare(`SELECT id, ${def.display} AS label FROM ${t}${tw()} ORDER BY id DESC`).all();
-    out[t] = rows.map(r => ({ value: r.id, label: r.label === null || r.label === undefined || r.label === '' ? `#${r.id}` : String(r.label) }));
+    const status = t === 'invoices' ? ', status' : '';
+    const rows = db.prepare(`SELECT id, ${def.display} AS label${status} FROM ${t}${tw()} ORDER BY id DESC`).all();
+    out[t] = rows.map(r => {
+      const label = r.label == null || r.label === '' ? `#${r.id}` : String(r.label);
+      // 保留旧关联的可读标签，但不再允许用户为新流水选择作废票。
+      return t === 'invoices' && voidStates.includes(r.status)
+        ? { value: r.id, label: label + '（已作废）', disabled: true }
+        : { value: r.id, label };
+    });
   }
   return out;
 }
@@ -631,9 +647,14 @@ function updateRow (table, id, input) {
   const sql = `UPDATE ${table} SET ${keys.map(k => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`
     + (tCondU ? ` AND ${tCondU}` : '');
   const info = db.prepare(sql).run(...keys.map(k => merged[k]), nowISO(), parseInt(id, 10));
-  // 命中 0 行 = 没改成（例如并发删除、或条件不匹配），不算脏
-  if (Number(info.changes) > 0) dirty.mark(table);
-  return { id: parseInt(id, 10) };
+  if (Number(info.changes) === 0) return { error: '记录已删除，请刷新后重试' };
+  dirty.mark(table);
+  const result = { id: cur.id };
+  if (table === 'invoices' && !voidStates.includes(cur.status) && voidStates.includes(merged.status)) {
+    result.linkedPayments = db.prepare('SELECT id FROM payments WHERE invoice_id = ?' + tw('', true) + ' ORDER BY id')
+      .all(cur.id).map(p => p.id);
+  }
+  return result;
 }
 
 /** 只校验、不写库（批量导入预览用，保证预览结果与真实导入一致） */
@@ -888,10 +909,10 @@ function scheduleAllocation () {
  *    排序一旦偏了，冲抵消到的节点就换了，整个计划/账龄区块全错 ——
  *    所以基线工具里对 alloc 做的是**全量逐项**比对，不是抽查。
  */
-function allocationFromRows (nodes) {
+function allocationFromRows (nodes, pid) {
   const pool = {};
   for (const p of db.prepare(`SELECT project_id, direction, SUM(amount) AS total
-    FROM payments${tw()} GROUP BY project_id, direction`).all()) {
+    FROM payments${pid ? ' WHERE project_id = ?' + tw('', true) : tw()} GROUP BY project_id, direction`).all(...(pid ? [pid] : []))) {
     pool[`${p.project_id}|${p.direction}`] = num(p.total);
   }
   const cmpNullFirst = (x, y) => {
@@ -947,7 +968,11 @@ function decorateSchedules (rows, allocIn) {
 
 function scheduleStats (projectId) {
   const pid = parseInt(projectId, 10);
-  const rows = decorateSchedules(db.prepare(`SELECT * FROM schedules WHERE project_id = ?${tw('', true)}`).all(pid));
+  const rows = db.prepare(`SELECT * FROM schedules WHERE project_id = ?${tw('', true)}`).all(pid);
+  return summarizeSchedules(decorateSchedules(rows, allocationFromRows(rows, pid)));
+}
+
+function summarizeSchedules (rows) {
   const agg = (dir) => {
     const list = rows.filter(r => r.direction === dir);
     const plan = round2(list.reduce((s, r) => s + num(r.amount), 0));
@@ -962,10 +987,12 @@ function scheduleStats (projectId) {
  * 合同变更：已确认的增减额汇总。
  * 只有「已确认」的变更才计入最终金额；草稿和已作废都不算。
  */
-function changeMap (table = 'contracts') {
+function changeMap (ids) {
   const map = new Map();
+  const selected = Array.isArray(ids) && ids.length > 0 && ids.length < 1000;
+  const cond = selected ? ` AND contract_id IN (${ids.map(() => '?').join(',')})` : '';
   for (const r of db.prepare(`SELECT contract_id, SUM(amount_delta) AS d, COUNT(*) AS n
-      FROM contract_changes cc WHERE cc.status = '已确认' AND cc.contract_id IS NOT NULL${tw('cc.', true)} GROUP BY contract_id`).all()) {
+      FROM contract_changes cc WHERE cc.status = '已确认' AND cc.contract_id IS NOT NULL${tw('cc.', true)}${cond} GROUP BY contract_id`).all(...(selected ? ids : []))) {
     map.set(r.contract_id, { delta: round2(r.d), count: r.n });
   }
   return map;
@@ -973,12 +1000,14 @@ function changeMap (table = 'contracts') {
 
 /** 给合同行补上「变更增减 / 最终金额」两个虚拟列 */
 function decorateContracts (rows) {
-  const ch = changeMap();
+  if (!rows.length) return rows;
+  const ch = changeMap(rows.map(r => r.id));
   for (const r of rows) {
     const c = ch.get(r.id) || { delta: 0, count: 0 };
     r.change_amount = c.delta;
     r.change_count = c.count;
     r.final_amount = round2(num(r.amount) + c.delta);
+    r.final_amount_ex_tax = round2(r.final_amount / (1 + num(r.tax_rate) / 100));
   }
   return rows;
 }
@@ -988,18 +1017,24 @@ function decorateContracts (rows) {
  * 收付款记录上有个「对应发票」字段，指向哪张票就算哪张票的已收款。
  * 填了这张票，就能看出：票开了钱没收 / 钱收了票没开。
  */
-function invoicePaidMap () {
+function invoicePaidMap (pid) {
   const map = new Map();
   for (const r of db.prepare(`SELECT invoice_id, SUM(amount) AS amt FROM payments p
-      WHERE p.invoice_id IS NOT NULL${tw('p.', true)} GROUP BY invoice_id`).all()) {
+      WHERE p.invoice_id IS NOT NULL${tw('p.', true)}${pid ? ' AND p.project_id = ?' : ''} GROUP BY invoice_id`).all(...(pid ? [pid] : []))) {
     map.set(r.invoice_id, round2(r.amt));
   }
   return map;
 }
 
-function decorateInvoices (rows) {
-  const paid = invoicePaidMap();
+function decorateInvoices (rows, pid) {
+  if (!rows.length) return rows;
+  const paid = invoicePaidMap(pid);
   for (const r of rows) {
+    r.voided = voidStates.includes(r.status);
+    if (r.voided) {
+      r.paid_amount = r.unpaid_amount = 0;
+      continue;
+    }
     const p = round2(paid.get(r.id) || 0);
     r.paid_amount = p;
     // 未收付不取负：多收的部分在"已收付"里能看出来
@@ -1045,8 +1080,8 @@ function decorateBatch (table, rows) {
  */
 function backfillInvoiceLinks () {
   const pays = db.prepare(`SELECT id, project_id, contract_id, direction, amount, pay_date
-    FROM payments WHERE invoice_id IS NULL ORDER BY pay_date, id`).all();
-  const invs = db.prepare("SELECT id, project_id, contract_id, direction, total_amount, issue_date FROM invoices WHERE status <> '作废'").all();
+    FROM payments WHERE invoice_id IS NULL${tw('', true)} ORDER BY pay_date, id`).all();
+  const invs = db.prepare(`SELECT id, project_id, contract_id, direction, total_amount, issue_date FROM invoices WHERE ${activeInvoice()}${tw('', true)}`).all();
   if (!pays.length || !invs.length) return { linked: 0, scanned: pays.length };
 
   const paid = invoicePaidMap();
@@ -1069,7 +1104,7 @@ function backfillInvoiceLinks () {
   const exact = idx(true), loose = idx(false);
 
   const t = nowISO();
-  const stmt = db.prepare('UPDATE payments SET invoice_id = ?, updated_at = ? WHERE id = ?');
+  const stmt = db.prepare('UPDATE payments SET invoice_id = ?, updated_at = ? WHERE id = ? AND invoice_id IS NULL' + tw('', true));
   let linked = 0, skipped = 0, amount = 0;
   // 整批一次事务：中途抛错（磁盘满 / 库被锁）不能留半挂账 ——
   // 否则接口报「失败」，可账已经挂了一半，用户重试又是另一批结果。
@@ -1090,7 +1125,7 @@ function backfillInvoiceLinks () {
       const need = num(p.amount);
       const target = cands.find(i => (room.get(i.id) || 0) + 0.005 >= need && need > 0);
       if (!target) { skipped++; continue; }
-      stmt.run(target.id, t, p.id);
+      if (!stmt.run(target.id, t, p.id).changes) { skipped++; continue; }
       room.set(target.id, round2((room.get(target.id) || 0) - need));
       linked++; amount = round2(amount + need);
     }
@@ -1119,11 +1154,9 @@ function invoiceReconcile (projectId) {
   // 拼接规则：pid 存在时已有 WHERE project_id，租户条件用 AND；没有 pid 时租户条件自己带 WHERE。
   // 单机模式 tw 系列全返回空串，SQL 与改前逐字相同。
   const hasW = !!pid;
-  const tInv = hasW ? tw('', true) : tw();
-  const tPay = hasW ? tw('p.', true) : tw('p.');
   const tPayRaw = hasW ? tw('', true) : tw();
-  const wInv = (pid ? 'WHERE project_id = ?' : '') + tInv;
-  const wPay = (pid ? 'WHERE p.project_id = ?' : '') + tPay;
+  const wInv = 'WHERE ' + activeInvoice() + (pid ? ' AND project_id = ?' : '') + tw('', true);
+  const wPay = 'WHERE ' + activeInvoice('i.') + (pid ? ' AND p.project_id = ?' : '') + tw('p.', true) + tw('i.', true);
   const args = pid ? [pid] : [];
   const inv = db.prepare(`SELECT
       COALESCE(SUM(CASE WHEN direction='out' THEN total_amount ELSE 0 END),0) AS out_total,
@@ -1226,19 +1259,29 @@ function projectStatsMany (ids, pre) {
     return m;
   };
 
-  const C = groupOf(`SELECT c.project_id AS pid,
-      COALESCE(SUM(CASE WHEN c.direction='in'  THEN c.amount + COALESCE(ch.delta, 0) ELSE 0 END),0) AS contract_in,
-      COALESCE(SUM(CASE WHEN c.direction='out' THEN c.amount + COALESCE(ch.delta, 0) ELSE 0 END),0) AS contract_out,
-      COALESCE(SUM(CASE WHEN c.direction='in'  THEN c.amount_ex_tax ELSE 0 END),0) AS contract_in_ex,
-      COALESCE(SUM(CASE WHEN c.direction='out' THEN c.amount_ex_tax ELSE 0 END),0) AS contract_out_ex,
+  // 按合同税率逐份折算确认后的最终金额，避免增减项只进入含税统计。
+  const C = groupOf(`WITH selected_contracts AS (
+      SELECT * FROM contracts WHERE project_id IN (${ph})${tw('', true)}
+    ), changed AS (
+      SELECT contract_id, SUM(amount_delta) AS delta FROM contract_changes
+      WHERE status='已确认' AND contract_id IN (SELECT id FROM selected_contracts)${tw('', true)}
+      GROUP BY contract_id
+    ), amounts AS (
+      SELECT b.*, COALESCE(ch.delta, 0) AS delta,
+        CASE WHEN COALESCE(ch.delta,0) = 0 THEN b.amount_ex_tax
+          ELSE ROUND(CAST((b.amount + ch.delta) / NULLIF(1.0 + COALESCE(b.tax_rate,0) / 100.0, 0) AS NUMERIC), 2)
+        END AS final_ex
+      FROM selected_contracts b LEFT JOIN changed ch ON ch.contract_id = b.id
+    )
+    SELECT c.project_id AS pid,
+      COALESCE(SUM(CASE WHEN c.direction='in'  THEN c.amount + c.delta ELSE 0 END),0) AS contract_in,
+      COALESCE(SUM(CASE WHEN c.direction='out' THEN c.amount + c.delta ELSE 0 END),0) AS contract_out,
+      COALESCE(SUM(CASE WHEN c.direction='in'  THEN c.final_ex ELSE 0 END),0) AS contract_in_ex,
+      COALESCE(SUM(CASE WHEN c.direction='out' THEN c.final_ex ELSE 0 END),0) AS contract_out_ex,
       COALESCE(SUM(CASE WHEN c.direction='in'  THEN c.amount ELSE 0 END),0) AS contract_in_base,
       COALESCE(SUM(CASE WHEN c.direction='out' THEN c.amount ELSE 0 END),0) AS contract_out_base,
       COUNT(*) AS contract_count
-    FROM contracts c
-    LEFT JOIN (SELECT contract_id, SUM(amount_delta) AS delta FROM contract_changes
-               WHERE status='已确认' AND contract_id IS NOT NULL GROUP BY contract_id) ch
-      ON ch.contract_id = c.id
-    WHERE c.project_id IN (${ph})${tw('c.', true)}
+    FROM amounts c
     GROUP BY c.project_id`);
 
   const P = groupOf(`SELECT project_id AS pid,
@@ -1251,7 +1294,7 @@ function projectStatsMany (ids, pre) {
       COALESCE(SUM(CASE WHEN direction='out' THEN total_amount ELSE 0 END),0) AS inv_out,
       COALESCE(SUM(CASE WHEN direction='in'  THEN total_amount ELSE 0 END),0) AS inv_in,
       COUNT(*) AS invoice_count
-    FROM invoices WHERE project_id IN (${ph})${tw('', true)} GROUP BY project_id`);
+    FROM invoices WHERE project_id IN (${ph}) AND ${activeInvoice()}${tw('', true)} GROUP BY project_id`);
 
   const M = groupOf(`SELECT project_id AS pid, COALESCE(SUM(amount),0) AS amt, COUNT(*) AS cnt
     FROM materials WHERE project_id IN (${ph})${tw('', true)} GROUP BY project_id`);
@@ -1281,7 +1324,7 @@ function projectStatsMany (ids, pre) {
       COALESCE(SUM(CASE WHEN p.direction='out' THEN p.amount ELSE 0 END),0) AS in_paid,
       COUNT(*) AS linked_count
     FROM payments p JOIN invoices i ON i.id = p.invoice_id
-    WHERE p.project_id IN (${ph})${tw('p.', true)}
+    WHERE p.project_id IN (${ph}) AND ${activeInvoice('i.')}${tw('p.', true)}${tw('i.', true)}
     GROUP BY p.project_id`);
 
   const EMPTY = {
@@ -1335,7 +1378,7 @@ function projectStatsMany (ids, pre) {
       inv_cover_rate: s.paid_in > 0 ? round2(Math.min(100, invOut / s.paid_in * 100)) : (invOut > 0 ? 100 : 0),
     });
 
-    // 预计毛利：合同口径（不含税），签约时的预期
+    // 预计毛利按变更后的不含税合同额计算
     s.gross_profit = round2(s.contract_in_ex - s.contract_out_ex);
     s.gross_rate = s.contract_in_ex > 0 ? round2(s.gross_profit / s.contract_in_ex * 100) : 0;
     // 动态毛利：真账口径（含税收入 − 实际发生成本），随时反映项目赚不赚钱
@@ -1396,7 +1439,7 @@ function dashboard () {
     maint_open: perProject.reduce((s, p) => s + p.maint_open, 0),
     maint_cost: sum('maint_cost'),
     payment_count: db.prepare('SELECT COUNT(*) n FROM payments' + tw()).get().n,
-    invoice_count: db.prepare('SELECT COUNT(*) n FROM invoices' + tw()).get().n,
+    invoice_count: db.prepare('SELECT COUNT(*) n FROM invoices WHERE ' + activeInvoice() + tw('', true)).get().n,
     partner_count: db.prepare('SELECT COUNT(*) n FROM partners' + tw()).get().n,
   };
   // 动态毛利：含税收入 − 实际发生成本（真账口径）
@@ -1704,7 +1747,7 @@ function weekFlows (t) {
   const r = db.prepare(`SELECT
       COALESCE(SUM(CASE WHEN direction='in'  THEN amount ELSE 0 END),0) AS in_w,
       COALESCE(SUM(CASE WHEN direction='out' THEN amount ELSE 0 END),0) AS out_w
-    FROM payments WHERE pay_date >= ?${tw('', true)}`).get(monISO);
+    FROM payments WHERE pay_date >= ? AND pay_date <= ?${tw('', true)}`).get(monISO, t);
   return { in: round2(r.in_w), out: round2(r.out_w) };
 }
 
@@ -1868,7 +1911,7 @@ function dashboardFor (perms) {
 }
 
 function projectDetail (id) {
-  const p = getRow('projects', id);
+  const p = readRow('projects', id);
   if (!p) return null;
   const pid = parseInt(id, 10);
   // 子表查询也要隔离：项目本身是本租户的（getRow 已按租户校验），
@@ -1883,19 +1926,21 @@ function projectDetail (id) {
     const { cols, from } = selectSQL('schedules');
     return db.prepare(`SELECT ${cols.join(', ')} FROM ${from} WHERE t.project_id = ?${tSuffix} ORDER BY t.direction, t.due_date, t.id`).all(pid);
   })();
-  decorateSchedules(sched);
+  decorateSchedules(sched, allocationFromRows(sched, pid));
   const inv = q('invoices', 't.issue_date DESC, t.id DESC');
-  decorateInvoices(inv);
+  decorateInvoices(inv, pid);
+  const stats = projectStats(pid);
+  Object.assign(p, stats);
   return {
     project: p,
-    contracts: q('contracts', 't.direction ASC, t.id DESC'),
+    contracts: decorateContracts(q('contracts', 't.direction ASC, t.id DESC')),
     schedules: sched,
     payments: q('payments', 't.pay_date DESC, t.id DESC'),
     invoices: inv,
     expenses: q('expenses', 't.expense_date DESC, t.id DESC'),
     materials: q('materials', 't.id DESC'),
     maintenance: q('maintenance', 't.report_date DESC, t.id DESC'),
-    stats: { ...projectStats(pid), schedule: scheduleStats(pid) },
+    stats: { ...stats, schedule: summarizeSchedules(sched) },
   };
 }
 
@@ -2152,29 +2197,15 @@ function planDateFor (contract, phase) {
   }
 }
 
-/**
- * 按合同「付款条款」自动生成收付款计划节点
- * @returns {{ok?:boolean, created?:number, nodes?:any[], warnings?:string[], error?:string}}
- */
-function generatePlan (contractId, opts = {}) {
-  const c = db.prepare('SELECT * FROM contracts WHERE id = ?').get(parseInt(contractId, 10));
-  if (!c) return { error: '合同不存在' };
-
+/** 预览和写入共享金额、日期、方向及尾差算法。 */
+function planDraft (c) {
   const { parsePaymentTerms } = require('./tools/extract.js');
   const parsed = parsePaymentTerms(c.payment_terms || '');
-  if (!parsed.nodes.length) {
-    return { error: '没有从「付款条款」里读到付款比例。请补充成像这样的内容：预付款30%，进度款40%，验收款25%，质保金5%' };
-  }
-  const existing = db.prepare('SELECT COUNT(*) n FROM schedules WHERE contract_id = ?').get(c.id).n;
-  if (existing && !opts.force) {
-    return { error: `该合同已有 ${existing} 个计划节点。如需重新生成，请先到「收付款计划」里删除原节点。`, existing };
-  }
-
-  const total = round2(num(c.amount));
+  const total = c.final_amount;
   const t = today();
   const nodes = [];
   let allocated = 0;
-  const ratioBased = parsed.nodes.some(n => n.ratio);
+  const ratioBased = parsed.nodes.every(n => n.ratio);
   parsed.nodes.forEach((n, i) => {
     let amount, ratio;
     if (n.ratio) {
@@ -2206,35 +2237,71 @@ function generatePlan (contractId, opts = {}) {
   if (ratioBased && Math.abs(parsed.sum - 100) > 0.01) {
     warnings.push(`付款条款里的比例合计是 ${parsed.sum}%，不是 100%，因此节点金额合计 ¥${allocated.toLocaleString('zh-CN')} 与合同额 ¥${total.toLocaleString('zh-CN')} 不一致，请核对后再用`);
   }
+  if (!ratioBased && allocated !== total && nodes.length) {
+    warnings.push(`计划合计 ¥${allocated}，与合同最终金额 ¥${total} 不同，请核对固定金额条款。`);
+  }
+  return {
+    nodes, warnings, sum: parsed.sum, amountWan: parsed.amountWan, allocated,
+    contract: { id: c.id, name: c.name, amount: total, direction: c.direction, terms: c.payment_terms },
+  };
+}
 
-  db.exec('BEGIN');
+function generatePlan (contractId, opts = {}) {
+  const preview = opts.preview === true;
+  const pg = db.dialect === 'postgres';
+  // SQLite 在读取前取得写锁，PG 锁定同一合同。并发生成不能各自看到空计划。
+  if (!preview) {
+    if (pg) db.exec('BEGIN');
+    else db.exec('BEGIN IMMEDIATE');
+  }
   try {
-    // ⚠️ 事务里再查一次。上面那次判断只在"单进程顺序执行"下成立；
-    //    专业版（compose）可能是多副本连同一个 PG，两个副本同时点「生成」时
-    //    会各自看到 0 个节点，然后各插一套 —— 同一个合同出现两份计划、
-    //    回款计划金额翻倍。查和写放进同一个事务里，至少让窗口小到可以接受。
-    const stillEmpty = db.prepare('SELECT COUNT(*) n FROM schedules WHERE contract_id = ?').get(c.id).n;
-    if (stillEmpty && !opts.force) {
+    const lock = pg && !preview ? ' FOR UPDATE' : '';
+    const c = db.prepare('SELECT * FROM contracts WHERE id = ?' + tw('', true) + lock).get(parseInt(contractId, 10));
+    if (!c) throw new Error('合同不存在');
+    const delta = db.prepare("SELECT COALESCE(SUM(amount_delta),0) AS total FROM contract_changes WHERE contract_id = ? AND status = '已确认'" + tw('', true)).get(c.id);
+    c.final_amount = round2(num(c.amount) + num(delta.total));
+    const draft = planDraft(c);
+    const existing = Number(db.prepare('SELECT COUNT(*) n FROM schedules WHERE contract_id = ?' + tw('', true)).get(c.id).n);
+    const old = existing ? db.prepare('SELECT * FROM schedules WHERE contract_id = ?' + tw('', true) + ' ORDER BY id' + lock).all(c.id) : [];
+    const revision = require('node:crypto').createHash('sha256').update(JSON.stringify([draft, old])).digest('hex');
+    if (preview) return { ok: true, preview: true, ...draft, revision, existing };
+    if (opts.revision != null && revision !== opts.revision) throw new Error('合同或计划已发生变化，请刷新后重新预览。');
+    if (!draft.nodes.length) throw new Error('付款条款中缺少比例或金额，例如预付款30%，验收款70%');
+    if (existing && !opts.force) {
       db.exec('ROLLBACK');
-      return { error: `该合同已有 ${stillEmpty} 个计划节点。如需重新生成，请先到「收付款计划」里删除原节点。`, existing: stillEmpty };
+      return { error: `该合同已有 ${existing} 个计划节点，请预览后确认是否覆盖。`, existing };
     }
-    // is_demo 跟着合同走：示例合同生成的计划节点也算「示例」，
-    // 否则「清空示例数据」清不掉它们，反复补写示例数据会不断累积。
-    const demoFlag = c.is_demo ? 1 : 0;
-    for (const n of nodes) {
-      const row = applyDerived('schedules', sanitize('schedules', n), new Set(Object.keys(n)));
-      const keys = Object.keys(row);
-      const ts = nowISO();
-      db.prepare(`INSERT INTO schedules (${keys.join(',')}, is_demo, created_at, updated_at) VALUES (${keys.map(() => '?').join(',')}, ?, ?, ?)`)
-        .run(...keys.map(k => row[k]), demoFlag, ts, ts);
+
+    // 同一阶段优先沿用节点 ID，保留附件和备注。无法对应的带附件节点禁止静默移除。
+    const unmatched = [...old];
+    const matched = draft.nodes.map(n => {
+      const i = unmatched.findIndex(r => r.phase === n.phase && r.direction === n.direction);
+      return i < 0 ? null : unmatched.splice(i, 1)[0];
+    });
+    if (unmatched.length && db.columns('attachments').includes('record_id')) {
+      const hasFile = db.prepare("SELECT 1 FROM attachments WHERE table_name = 'schedules' AND record_id = ? LIMIT 1");
+      if (unmatched.some(r => hasFile.get(r.id))) throw new Error('将被移除的计划节点有附件，请先在收付款计划中处理后再覆盖。');
+    }
+    for (const r of unmatched) deleteRow('schedules', r.id);
+    for (const [i, n] of draft.nodes.entries()) {
+      const prev = matched[i];
+      if (prev) {
+        const r = updateRow('schedules', prev.id, { ...n, remark: prev.remark });
+        if (r.error) throw new Error(r.error);
+      } else {
+        const r = insertRow('schedules', n);
+        if (r.error) throw new Error(r.error);
+        if (c.is_demo) db.prepare('UPDATE schedules SET is_demo = 1 WHERE id = ?' + tw('', true)).run(r.id);
+      }
     }
     db.exec('COMMIT');
-    dirty.mark('schedules');
+    return { ok: true, ...draft, created: draft.nodes.length, replaced: old.length };
   } catch (e) {
-    db.exec('ROLLBACK');
+    if (!preview) {
+      try { db.exec('ROLLBACK'); } catch { /* 保留原始错误 */ }
+    }
     return { error: '生成失败：' + e.message };
   }
-  return { ok: true, created: nodes.length, nodes, warnings, contract: { id: c.id, name: c.name, amount: total, direction: c.direction } };
 }
 
 /**
@@ -2394,7 +2461,7 @@ module.exports = {
   dialect: driver.dialect,
   isPg: driver.isPg,
   describeDb: driver.describe,
-  db, DB_FILE, DB_FILE_SAFE, DATA_DIR, init, DB_FILE_NAME: path.basename(DB_FILE),
+  db, DB_FILE, DB_FILE_SAFE, DB_EXISTED, DATA_DIR, init, DB_FILE_NAME: path.basename(DB_FILE),
   // 连接串要透出去：pg_dump / pg_restore 这类外部工具必须用它。
   // 之前没导出，restore-backup.js 里 dbf.DB_URL 是 undefined，
   // pg_restore 收到 -d undefined 就退回 Unix socket + 当前 OS 用户，

@@ -68,6 +68,7 @@ function createTable () {
     ocr_at TEXT,
     is_demo INTEGER DEFAULT 0,
     detached INTEGER DEFAULT 0,
+    trash_id BIGINT,
     uploaded_by INTEGER,
     created_at TEXT,
     updated_at TEXT,
@@ -76,6 +77,7 @@ function createTable () {
   // 兼容老库：补上后加的列
   const cols = new Set(db.prepare('PRAGMA table_info(attachments)').all().map(r => r.name));
   if (!cols.has('detached')) db.exec('ALTER TABLE attachments ADD COLUMN detached INTEGER DEFAULT 0;');
+  if (!cols.has('trash_id')) db.exec('ALTER TABLE attachments ADD COLUMN trash_id BIGINT;');
   // 上传者。暂存附件（还没挂到记录上）按上传者隔离 —— 没有这一列时，
   // canSeeAttachment 只能对所有人放行，等于谁都能翻到别人传的发票原图
   // （票面含税号、开户行、银行账号）。
@@ -249,8 +251,9 @@ function stats () {
 function linkByToken (token, tableName, recordId) {
   if (!token || !recordId) return 0;
   const projectId = resolveProjectId(tableName, recordId);
-  const info = db.prepare(`UPDATE attachments SET table_name = ?, record_id = ?, project_id = COALESCE(?, project_id), token = NULL, updated_at = ?
-    WHERE token = ? AND record_id IS NULL`)
+  const scope = tenantCtx.scope('');
+  const info = db.prepare(`UPDATE attachments SET table_name = ?, record_id = ?, project_id = COALESCE(?, project_id), token = NULL, detached = 0, trash_id = NULL, updated_at = ?
+    WHERE token = ? AND record_id IS NULL AND detached = 0${scope ? ' AND ' + scope : ''}`)
     .run(tableName, parseInt(recordId, 10), projectId, nowISO(), token);
   return Number(info.changes);
 }
@@ -285,12 +288,24 @@ function removeForProject (projectId) {
 }
 
 /** 解除关联但保留文件（用户选择"只删记录、保留扫描件"时用） */
-function detachIds (ids) {
+function detachIds (ids, trashId = null) {
   const stmt = db.prepare(`UPDATE attachments
-    SET table_name = NULL, record_id = NULL, detached = 1, updated_at = ?
-    WHERE id = ?`);
+    SET table_name = NULL, record_id = NULL, detached = 1, token = NULL, trash_id = ?, updated_at = ?
+    WHERE id = ? AND detached = 0`);
   let n = 0;
-  for (const id of ids) n += Number(stmt.run(nowISO(), id).changes);
+  for (const id of ids) n += Number(stmt.run(trashId, nowISO(), id).changes);
+  return n;
+}
+
+// 仅当附件仍属于快照中的原记录时才解除关联。项目级未挂接记录也必须匹配 NULL。
+function detachRefs (refs, trashId) {
+  const scope = tenantCtx.scope('');
+  const stmt = db.prepare(`UPDATE attachments
+    SET table_name = NULL, record_id = NULL, detached = 1, token = NULL, trash_id = ?, updated_at = ?
+    WHERE id = ? AND detached = 0 AND COALESCE(table_name, '') = ?
+      AND COALESCE(record_id, 0) = ?${scope ? ' AND ' + scope : ''}`);
+  let n = 0;
+  for (const r of refs) n += Number(stmt.run(trashId, nowISO(), r.id, r.table_name || '', r.record_id || 0).changes);
   return n;
 }
 
@@ -332,11 +347,12 @@ function detachForProject (projectId) {
 function linkIds (ids, tableName, recordId, opts = {}) {
   if (!ids || !ids.length || !recordId) return 0;
   const projectId = resolveProjectId(tableName, recordId);
+  const scope = tenantCtx.scope('');
   const stmt = db.prepare(`UPDATE attachments
-    SET table_name = ?, record_id = ?, project_id = COALESCE(?, project_id), token = NULL, updated_at = ?
+    SET table_name = ?, record_id = ?, project_id = COALESCE(?, project_id), token = NULL, detached = 0, trash_id = NULL, updated_at = ?
     WHERE id = ?
       AND (table_name IS NULL OR (table_name = ? AND record_id = ?))
-      AND (? = 1 OR uploaded_by IS NULL OR uploaded_by = ?)`);
+      AND (? = 1 OR uploaded_by IS NULL OR uploaded_by = ?)${scope ? ' AND ' + scope : ''}`);
   const rid = parseInt(recordId, 10);
   const admin = opts.isAdmin ? 1 : 0;
   const uid = opts.userId == null ? null : parseInt(opts.userId, 10);
@@ -349,17 +365,31 @@ function linkIds (ids, tableName, recordId, opts = {}) {
   return n;
 }
 
-/** 从回收站还原时，把附件接回原记录 */
-function reattach (ref) {
-  if (!ref || !ref.id) return 0;
-  const row = get(ref.id);
-  if (!row) return 0;
-  const tableName = ref.table_name || null;
-  const recordId = ref.record_id ? parseInt(ref.record_id, 10) : null;
-  const projectId = (tableName && recordId) ? resolveProjectId(tableName, recordId) : null;
-  db.prepare(`UPDATE attachments
-    SET table_name = ?, record_id = ?, project_id = COALESCE(?, project_id), detached = 0, updated_at = ?
-    WHERE id = ?`).run(tableName, recordId, projectId, nowISO(), ref.id);
+// 归属判断与写入是同一条 SQL。A 删除 → 转挂 B → B 删除时，只有 B 的条目能处理文件。
+const detachedOnly = 'record_id IS NULL AND table_name IS NULL AND detached = 1';
+function reattach (ref, trashId) {
+  const table = ref.table_name || null;
+  const id = ref.record_id || null;
+  const pid = table && id ? resolveProjectId(table, id) : null;
+  const tc = tenantCtx.scope('');
+  const result = db.prepare(`UPDATE attachments
+    SET table_name = ?, record_id = ?, project_id = COALESCE(?, project_id), detached = 0, trash_id = NULL, updated_at = ?
+    WHERE id = ? AND ${detachedOnly} AND (trash_id = ? OR trash_id IS NULL)${tc ? ' AND ' + tc : ''}`)
+    .run(table, id, pid, nowISO(), ref.id, trashId);
+  return Number(result.changes);
+}
+
+// 老快照没有可靠的归属标记，允许用户还原，但不能自动物理删除。
+function purgeDetached (id, trashId, afterCommit) {
+  const row = get(id);
+  if (!row || !trashId) return 0;
+  const scope = tenantCtx.scope('');
+  const result = db.prepare(`DELETE FROM attachments WHERE id = ? AND trash_id = ? AND ${detachedOnly}${scope ? ' AND ' + scope : ''}`).run(id, trashId);
+  if (!Number(result.changes)) return 0;
+  dirty.mark('attachments');
+  const discard = () => storage.remove(row.stored_name);
+  if (afterCommit) afterCommit.push(discard);
+  else discard();
   return 1;
 }
 
@@ -368,9 +398,17 @@ function reattach (ref) {
 function purgeOrphans (days = 7) {
   // created_at 是本地时间串，比较基准必须同样是本地时间（原因见 db.daysAgoISO）
   const cut = daysAgoISO(days);
-  const rows = db.prepare('SELECT id FROM attachments WHERE record_id IS NULL AND detached = 0 AND created_at < ?').all(cut);
-  for (const r of rows) remove(r.id);
-  return rows.length;
+  const where = 'record_id IS NULL AND detached = 0 AND trash_id IS NULL AND created_at < ?';
+  const rows = db.prepare('SELECT id, stored_name FROM attachments WHERE ' + where).all(cut);
+  const drop = db.prepare('DELETE FROM attachments WHERE id = ? AND ' + where);
+  let count = 0;
+  for (const row of rows) {
+    if (!Number(drop.run(row.id, cut).changes)) continue;
+    storage.remove(row.stored_name);
+    count++;
+  }
+  if (count) dirty.mark('attachments');
+  return count;
 }
 
 /** 统计某个项目（含其下所有子记录）的附件数量 */
@@ -416,7 +454,7 @@ function forRecord (tableName, recordId) {
 module.exports = {
   ATTACH_DIR, OCR_EXT, ALLOW_EXT, MIME,
   ensureDir, createTable, add, get, list, remove, update, stats, linkByToken, linkIds,
-  removeForRecord, removeForProject, detachForRecord, detachForProject, detachIds, reattach,
+  removeForRecord, removeForProject, detachForRecord, detachForProject, detachIds, detachRefs, reattach, purgeDetached,
   purgeOrphans, countForProject, countsFor, search, forRecord,
   absPathOf, mimeOf, extOf, isOcrExt, isImage, safeDisplayName, resolveProjectId, totalBytes,
 };

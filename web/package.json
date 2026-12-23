@@ -1,7 +1,7 @@
 {
   "name": "elv-pms-web",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "description": "弱电智能化工程项目管理系统 —— Web 前端（React 18 + TS + Tailwind）",
   "scripts": {

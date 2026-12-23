@@ -30,16 +30,17 @@ export function Modal({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[600] flex items-start justify-center overflow-y-auto p-6"
+      className="fixed inset-0 z-[600] flex items-start justify-center overflow-y-auto p-2 sm:p-6"
       style={{ background: 'rgba(15,23,42,.32)', backdropFilter: 'blur(6px)' }}
       onMouseDown={e => { if (e.target === e.currentTarget) onClose() }}
     >
       <div
-        className={cn('my-auto w-full animate-float-in rounded-card bg-surface shadow-pop', W, className)}
+        role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : undefined}
+        className={cn('app-modal my-auto min-w-0 w-full animate-float-in rounded-card bg-surface shadow-pop', W, className)}
         onMouseDown={e => e.stopPropagation()}
       >
         {title !== undefined && (
-          <div className="flex items-center gap-3 px-6 pb-4 pt-6">
+          <div className="flex items-center gap-3 px-4 pb-4 pt-4 sm:px-6 sm:pt-6">
             <h3 className="text-[16px] font-bold text-ink-900">{title}</h3>
             <button
               onClick={onClose}
@@ -50,8 +51,8 @@ export function Modal({
             </button>
           </div>
         )}
-        <div className="max-h-[70vh] overflow-y-auto px-6 pb-2">{children}</div>
-        {footer && <div className="flex items-center justify-end gap-3 px-6 pb-6 pt-4">{footer}</div>}
+        <div className="max-h-[min(70dvh,calc(100dvh-166px))] overflow-y-auto px-4 pb-2 sm:px-6">{children}</div>
+        {footer && <div className="flex flex-wrap items-center justify-end gap-3 px-4 pb-4 pt-4 sm:px-6 sm:pb-6">{footer}</div>}
       </div>
     </div>,
     document.body,

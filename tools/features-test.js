@@ -165,19 +165,9 @@ async function upload (table, recordId, file) {
   check('统计已恢复', dashBack.totals.project_count === BASE_TOTALS.project_count + 1,
     `项目 ${dashBack.totals.project_count}（测试前 ${BASE_TOTALS.project_count}，本测试新建了 1 个）`);
 
-  // ================= 5. 彻底删除 =================
-  console.log('\n[5] 彻底删除');
-  const del2 = await post(`/api/delete/projects/${proj.id}`, { cascade: true, keepAttachments: false });
-  const purge = await post(`/api/trash/${del2.body.trashId}/purge`, {});
-  check('彻底删除回收站条目', purge.status === 200, JSON.stringify(purge.body));
-  check('条目已从回收站消失', !(await get('/api/trash')).rows.some(t => t.id === del2.body.trashId));
-
-  // ================= 6. 对账单 =================
-  console.log('\n[6] 对账单数据');
-  // 用本测试自己建的项目，不要写死示例项目的 id（用户清空示例后 id 会变）
-  // 对账单要挑一个「还在的、而且有合同/收付款」的项目：不能写死 id（用户清空示例后会变），
-  // 也不能用上面那个 —— 第 5 节刚把它彻底删了。
-  const stPid = (((await get('/api/list/projects?q=DEMO-')).rows || [])[0] || {}).id;
+  // ================= 5. 对账单数据 =================
+  console.log('\n[5] 对账单数据');
+  const stPid = proj.id;
   const st = await get('/api/statement/' + stPid);
   const stStats = st && st.stats ? st.stats : {};
   check('对账单接口可用', !!(st && st.project) && !!(st && st.stats),
@@ -185,6 +175,22 @@ async function upload (table, recordId, file) {
   check('含甲方信息', !!(st && st.client), st && st.client ? st.client.name : '无');
   check('含合同/收款/发票明细', !!(st && Array.isArray(st.contracts) && Array.isArray(st.payments) && Array.isArray(st.invoices)), '');
   check('应收余额与看板一致', typeof stStats.receivable === 'number', '¥' + stStats.receivable);
+
+  await post('/api/save/payments', { id: pay.id, invoice_id: inv.id });
+  const voided = (await post('/api/save/invoices', { id: inv.id, status: '已作废' })).body;
+  check('作废票提示复核原关联收付款', !!voided.note?.includes('1 笔收付款'), voided.note || voided.error);
+  const options = (await get('/api/meta')).options.invoices;
+  check('作废票保留可读标签，不能再次选用', options.some(o => o.value === inv.id && o.disabled && o.label.includes('已作废')));
+
+  const history = await get('/api/logs?table_name=invoices&q=' + encodeURIComponent(TAG));
+  check('作废日志保留原流水编号', history.rows.some(l => l.action === 'update' && l.summary.includes('原关联收付款 #' + pay.id) && l.summary.includes('已作废')));
+
+  // ================= 6. 彻底删除 =================
+  console.log('\n[6] 彻底删除');
+  const del2 = await post(`/api/delete/projects/${proj.id}`, { cascade: true, keepAttachments: false });
+  const purge = await post(`/api/trash/${del2.body.trashId}/purge`, {});
+  check('彻底删除回收站条目', purge.status === 200, JSON.stringify(purge.body));
+  check('条目已从回收站消失', !(await get('/api/trash')).rows.some(t => t.id === del2.body.trashId));
 
   // ================= 7. 清理 =================
   console.log('\n[7] 清理');
@@ -221,15 +227,31 @@ async function upload (table, recordId, file) {
     const pj = (await get('/api/list/projects?limit=100')).rows.find(r => r.id === c1.body.id);
     check('项目的收入合同额跟着变', Number(pj.contract_in) === 3200000, String(pj.contract_in));
 
-    // 2) 改金额 → 更新那一份，不新建
+    // 2) 旧表单传入的汇总不能改写合同。主动改金额统一走合同接口。
     const c2 = await post('/api/save/projects', {
       id: c1.body.id, name: pname, code: TAG + '-A', status: '进行中', _main_contract: 4500000,
     });
-    check('改金额保存成功', c2.body.ok === true, c2.body.error || c2.body.note);
-    check('提示是「已更新」', typeof c2.body.note === 'string' && c2.body.note.includes('更新'), c2.body.note);
+    check('旧版项目编辑请求仍能保存项目', c2.body.ok === true, c2.body.error || c2.body.note);
+    check('明确提示去合同管理修改', c2.body.note?.includes('合同管理'), c2.body.note);
+    check('旧表单不覆盖原合同', Number((await mine())[0].amount) === 3200000);
+    const changed = await post('/api/save/contracts', { id: cs[0].id, amount: 4500000 });
+    check('通过合同接口修改原额', changed.body.ok === true, changed.body.error);
     cs = await mine();
     check('没有重复建合同', cs.length === 1, `${cs.length} 份`);
     check('金额已更新', Number(cs[0].amount) === 4500000, String(cs[0].amount));
+
+    // 旧表单会把含变更的汇总传回 _main_contract，不能改写原额。
+    const change = await post('/api/save/contract_changes', {
+      contract_id: cs[0].id, title: '增项', amount_delta: 10000, change_date: '2026-01-20', status: '已确认',
+    });
+    for (const remark of ['第一次只改备注', '第二次只改备注']) {
+      const current = await get('/api/get/projects/' + c1.body.id);
+      const edited = await post('/api/save/projects', { id: current.id, remark, _main_contract: current.contract_in });
+      const [main] = await mine();
+      check(remark + '不重复计入变更', edited.body.ok && main.amount === 4500000 && main.final_amount === 4510000,
+        `原额 ${main.amount} / 最终 ${main.final_amount}`);
+    }
+    await post('/api/delete/contract_changes/' + change.body.id, { cascade: true });
 
     // 3) 已有多份收入合同时不擅自改
     const extra = await post('/api/save/contracts', {
@@ -239,7 +261,7 @@ async function upload (table, recordId, file) {
     const c3 = await post('/api/save/projects', {
       id: c1.body.id, name: pname, code: TAG + '-A', status: '进行中', _main_contract: 9000000,
     });
-    check('多份合同时给出明确提示', typeof c3.body.note === 'string' && c3.body.note.includes('2 份'), c3.body.note);
+    check('多份合同时给出明确提示', typeof c3.body.note === 'string' && c3.body.note.includes('合同管理'), c3.body.note);
     cs = await mine();
     check('多份合同时一份都没被改', cs.every(r => Number(r.amount) !== 9000000), cs.map(r => r.amount).join('/'));
     check('项目合计仍是两份之和', Number((await get('/api/list/projects?limit=100')).rows.find(r => r.id === c1.body.id).contract_in) === 5000000);

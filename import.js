@@ -7,6 +7,7 @@
  */
 const { TABLES, TABLE_ORDER } = require('./schema.js');
 const dbf = require('./db.js');
+const tenant = require('./tenant.js');
 const { excelSerialToDate } = require('./tools/tabular.js');
 
 // 常用别名（用户自己的叫法）
@@ -131,7 +132,8 @@ const refCache = new Map();
 function buildRefIndex (refTable) {
   if (refCache.has(refTable)) return refCache.get(refTable);
   const cols = REF_LOOKUP[refTable] || ['name'];
-  const rows = dbf.db.prepare(`SELECT id, ${cols.join(', ')} FROM ${refTable}`).all();
+  const scope = tenant.scope('');
+  const rows = dbf.db.prepare(`SELECT id, ${cols.join(', ')} FROM ${refTable}${scope ? ' WHERE ' + scope : ''}`).all();
   const exact = new Map();
   for (const r of rows) {
     for (const c of cols) {
@@ -139,7 +141,8 @@ function buildRefIndex (refTable) {
       if (k && !exact.has(k)) exact.set(k, r.id);
     }
   }
-  const idx = { rows, exact };
+  const labels = new Map(rows.map(r => [r.id, cols.map(c => r[c]).filter(Boolean).join(' · ')]));
+  const idx = { rows, exact, labels };
   refCache.set(refTable, idx);
   return idx;
 }
@@ -150,6 +153,7 @@ function resolveRef (refTable, value, opts = {}) {
   if (!raw) return { id: null };
   const idx = buildRefIndex(refTable);
   const k = norm(raw);
+  if (!k) return { error: '名称不能为空或仅包含标点' };
   if (idx.exact.has(k)) return { id: idx.exact.get(k) };
 
   // 宽松匹配：互相包含
@@ -166,11 +170,8 @@ function resolveRef (refTable, value, opts = {}) {
   }
   if (best) return { id: best, fuzzy: true };
 
-  // 往来单位允许自动新建
-  if (refTable === 'partners' && opts.autoCreatePartners) {
-    const r = dbf.insertRow('partners', { name: raw, type: '其他' });
-    if (!r.error) { invalidateRefCache(); return { id: r.id, created: true }; }
-  }
+  // 两阶段解析。预览和校验都只记录意向，不写库。
+  if (refTable === 'partners' && opts.autoCreatePartners) return { create: raw };
   const label = TABLES[refTable].label;
   const hint = idx.rows.slice(0, 3).map(r => r[REF_LOOKUP[refTable][0]]).filter(Boolean).join('、');
   return { error: `找不到${label}「${raw}」${hint ? '（系统里现有：' + hint + '…）' : '（请先在「' + label + '」里建好，或勾选"自动新建往来单位"）'}` };
@@ -214,11 +215,27 @@ function normalizeSelect (field, raw) {
   return hit || s;
 }
 
+// 进项和销项的方向由票据决定，不能和合同/流水共用前缀匹配。
+function directionOf (table, raw) {
+  const key = raw.trim().toLowerCase().replace(/\s+/g, '').replace(/\(/g, '（').replace(/\)/g, '）');
+  if (['in', 'out'].includes(key)) return key;
+  if (table === 'invoices') {
+    if (['进', '进项', '进项票', '进项发票', '进项（收到）', '收到', '收票', '进票', '付款', '支出'].includes(key)) return 'in';
+    if (['销', '销项', '销项票', '销项发票', '销项（我开出）', '开出', '开票', '销票', '收款', '收入'].includes(key)) return 'out';
+  } else {
+    if (['收', '收款', '收入', '收入合同', '进', '进账'].includes(key)) return 'in';
+    if (['付', '付款', '支出', '支出合同', '出', '出账'].includes(key)) return 'out';
+  }
+  return null;
+}
+
 /** 处理一行 */
 function processRow (table, cells, cols, opts = {}) {
   const out = {};
   const errors = [];
   const notes = [];
+  const pending = new Map();
+  const matches = {};
   cols.forEach((fieldName, i) => {
     if (!fieldName) return;
     const f = TABLES[table].fields.find(x => x.name === fieldName);
@@ -229,7 +246,15 @@ function processRow (table, cells, cols, opts = {}) {
     if (f.type === 'ref') {
       const r = resolveRef(f.refTable, raw, opts);
       if (r.error) errors.push(`${f.label}：${r.error}`);
-      else { out[fieldName] = r.id; if (r.created) notes.push(`${f.label}「${raw}」已自动新建`); }
+      else if (r.create) {
+        pending.set(fieldName, r.create);
+        matches[fieldName] = { label: r.create, kind: 'create' };
+      } else {
+        out[fieldName] = r.id;
+        const label = buildRefIndex(f.refTable).labels.get(r.id) || raw;
+        matches[fieldName] = { label, kind: r.fuzzy ? 'fuzzy' : 'exact' };
+        if (r.fuzzy) notes.push(`${f.label}「${raw}」近似匹配到「${label}」，请核对`);
+      }
       return;
     }
     if (f.type === 'date') {
@@ -239,9 +264,16 @@ function processRow (table, cells, cols, opts = {}) {
       return;
     }
     if (f.type === 'money' || f.type === 'number' || f.type === 'percent') {
-      const n = parseNum(raw);
+      const pct = f.type === 'percent' || fieldName === 'tax_rate' || fieldName === 'ratio';
+      const n = parseNum(pct && cells.percentColumns?.has(i) ? Number(raw) * 100 : raw);
       if (n === null) errors.push(`${f.label}「${raw}」不是数字`);
       else out[fieldName] = n;
+      return;
+    }
+    if (fieldName === 'direction') {
+      const dir = directionOf(table, raw);
+      if (!dir) errors.push(`${f.label}「${raw}」无法识别，请按模板填写`);
+      else out[fieldName] = dir;
       return;
     }
     if (f.type === 'select') { out[fieldName] = normalizeSelect(f, raw); return; }
@@ -261,17 +293,39 @@ function processRow (table, cells, cols, opts = {}) {
     out[fieldName] = raw;
   });
 
-  // 收支方向容错：收/收款/收入 → in；付/付款/支出 → out
-  if (TABLES[table].fields.some(f => f.name === 'direction') && out.direction) {
-    const v = String(out.direction).trim();
-    if (/^(收|收款|收入|进|销项)/.test(v)) out.direction = table === 'invoices' ? 'out' : 'in';
-    else if (/^(付|付款|支出|出|进项)/.test(v)) out.direction = table === 'invoices' ? 'in' : 'out';
+  return { row: out, errors, notes, pending, matches };
+}
+
+/** 仅当本行需要同时创建往来单位时才需要事务。 */
+function insertImportedRow (table, row, pending, createdIds) {
+  if (!pending.size) return dbf.insertRow(table, row);
+  // 本批新单位只能按规范名称复用，不能混入近似匹配，避免提交时将两个待建单位合并。
+  const staged = new Map();
+  dbf.db.exec('BEGIN');
+  try {
+    for (const [key, name] of pending) {
+      const normalized = norm(name);
+      const id = staged.get(normalized) || createdIds.get(normalized);
+      if (id) { row[key] = id; continue; }
+      const partner = dbf.insertRow('partners', { name, type: '其他' });
+      if (partner.error) throw Object.assign(new Error(partner.error), { rowError: true });
+      row[key] = partner.id;
+      staged.set(normalized, partner.id);
+    }
+    const result = dbf.insertRow(table, row);
+    if (result.error) throw Object.assign(new Error(result.error), { rowError: true });
+    dbf.db.exec('COMMIT');
+    for (const [name, id] of staged) createdIds.set(name, id);
+    return result;
+  } catch (e) {
+    try { dbf.db.exec('ROLLBACK'); } catch { /* 保留原始错误 */ }
+    throw e;
   }
-  return { row: out, errors, notes };
 }
 
 // ---------------- 模板与导入 ----------------
 function buildTemplate (table) {
+  invalidateRefCache();
   const def = TABLES[table];
   const fields = importableFields(table);
   const headers = fields.map(f => f.label);
@@ -322,44 +376,41 @@ function runImport (table, headers, rows, opts = {}) {
     };
   }
 
-  const results = { ok: true, table, mapped, unknownHeaders: unknown, inserted: 0, skipped: 0, errors: [], notes: [], preview: [] };
-  const limit = opts.preview ? Math.min(rows.length, 30) : rows.length;
-
-  for (let i = 0; i < limit; i++) {
-    const cells = rows[i];
-    const { row, errors, notes } = processRow(table, cells, cols, opts);
-    if (errors.length) {
-      results.errors.push({ line: i + 2, messages: errors });
-      results.skipped++;
-      if (results.preview.length < 30) results.preview.push({ line: i + 2, ok: false, messages: errors });
-      continue;
+  const results = { ok: true, table, mapped, cols, unknownHeaders: unknown, inserted: 0, skipped: 0,
+    errors: [], notes: [], preview: [], newPartners: [], newPartnerCount: 0 };
+  const preview = opts.preview || opts.dryRun;
+  const partners = new Map(), createdIds = new Map();
+  for (const [i, cells] of rows.entries()) {
+    const line = cells.sourceLine || i + 2;
+    const { row, errors, notes, pending, matches } = processRow(table, cells, cols, opts);
+    if (!errors.length) {
+      const check = dbf.dryRunRow(table, row);
+      if (check.error) errors.push(check.error);
     }
-    if (opts.preview) {
-      // 预览必须走和真实导入一样的校验，否则会把必填缺失的行也算成"可导入"
-      const chk = dbf.dryRunRow(table, row);
-      if (chk.error) {
-        results.errors.push({ line: i + 2, messages: [chk.error] });
-        results.skipped++;
-        if (results.preview.length < 30) results.preview.push({ line: i + 2, ok: false, messages: [chk.error] });
-      } else {
-        results.inserted++;
-        if (results.preview.length < 30) results.preview.push({ line: i + 2, ok: true, row });
+    if (!errors.length && !preview) {
+      try {
+        const result = insertImportedRow(table, row, pending, createdIds);
+        if (result.error) errors.push(result.error);
+      } catch (e) {
+        // 只有确定未提交的本行校验或约束错误可跳过。连接、磁盘等异常必须终止。
+        if (!e.rowError && (e.errcode & 255) !== 19 && !/violates .+ constraint/i.test(e.message)) throw e;
+        errors.push(e.message);
       }
-      continue;
     }
-    const r = opts.dryRun ? dbf.dryRunRow(table, row) : dbf.insertRow(table, row);
-    if (r.error) {
-      results.errors.push({ line: i + 2, messages: [r.error] });
+    if (errors.length) {
       results.skipped++;
-      if (results.preview.length < 30) results.preview.push({ line: i + 2, ok: false, messages: [r.error] });
+      if (results.errors.length < 30) results.errors.push({ line, messages: errors });
+      if (results.preview.length < 30) results.preview.push({ line, ok: false, messages: errors });
     } else {
       results.inserted++;
-      if (results.preview.length < 30) results.preview.push({ line: i + 2, ok: true, row });
+      for (const name of pending.values()) if (!partners.has(norm(name))) partners.set(norm(name), name);
+      if (results.preview.length < 30) results.preview.push({ line, ok: true, row, matches });
+      for (const n of notes) if (results.notes.length < 20) results.notes.push(`第 ${line} 行：${n}`);
     }
-    for (const n of notes) if (results.notes.length < 20) results.notes.push(`第 ${i + 2} 行：${n}`);
   }
-  if (opts.preview && rows.length > limit) results.truncated = rows.length - limit;
-  if (results.errors.length > 30) results.errors = results.errors.slice(0, 30);
+  results.newPartners = [...partners.values()].slice(0, 20);
+  results.newPartnerCount = partners.size;
+  results.truncated = Math.max(0, rows.length - results.preview.length);
   return results;
 }
 

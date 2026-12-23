@@ -19,8 +19,8 @@ const { spawnSync } = require('node:child_process');
 
 const ROOT = path.join(__dirname, '..');
 const OUT = path.join(ROOT, process.env.PMS_ARTIFACT_OUT || 'dist-artifacts');
-const VER = process.env.PMS_VERSION ||
-  (JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version || '1.0.0');
+const packageVersion = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+const VER = process.env.PMS_VERSION || packageVersion;
 const WORK = path.join(OUT, '_verify');
 
 let bad = 0;
@@ -43,6 +43,7 @@ const countFiles = (dir) => {
 
 (async () => {
   console.log('\n验证交付包  ' + '═'.repeat(46));
+  ok(VER === packageVersion, `发布版本 ${VER} 与源码版本 ${packageVersion} 一致`);
   rmrf(WORK);
   fs.mkdirSync(WORK, { recursive: true });
 
@@ -59,6 +60,13 @@ const countFiles = (dir) => {
     const buf = Buffer.alloc(2);
     fs.readSync(fd, buf, 0, 2, 0); fs.closeSync(fd);
     ok(buf.toString('latin1') === 'MZ', '是合法的 Windows 可执行文件（MZ 头）');
+    if (process.platform === 'win32') {
+      const metadata = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        '$v = [Diagnostics.FileVersionInfo]::GetVersionInfo($env:PMS_VERIFY_EXE); "$($v.ProductVersion)|$($v.FileVersion)"'],
+        { encoding: 'utf8', windowsHide: true, timeout: 15000, env: { ...process.env, PMS_VERIFY_EXE: exe } });
+      const expected = `${VER}|${VER.split(/[-+]/)[0]}.0`;
+      ok(metadata.status === 0 && metadata.stdout.trim() === expected, '安装程序产品版本和文件版本 ' + expected);
+    }
   }
 
   /* ---------- Docker zip ---------- */
@@ -84,6 +92,9 @@ const countFiles = (dir) => {
     ok(!D('data'), '不含 data/（业务数据）');
     ok(!D('backup'), '不含 backup/');
     const dj = JSON.parse(fs.readFileSync(path.join(dtmp, 'package.json'), 'utf8'));
+    ok(dj.version === VER, 'Docker 包中的程序版本 ' + VER);
+    const envVersion = /^VERSION=(.+)$/m.exec(fs.readFileSync(path.join(dtmp, '.env.example'), 'utf8'));
+    ok(envVersion?.[1].trim() === VER, 'Docker 镜像标签 ' + VER);
     ok(!!(dj.dependencies || {}).pg, 'package.json 保留 pg 依赖');
     console.log(`    文件数 ${countFiles(dtmp)}`);
   }
@@ -109,6 +120,8 @@ const countFiles = (dir) => {
     ok(L('public/index.html'), 'public/index.html');
     // npm ci 需要 lock 文件，否则 deploy.sh 会退回 npm install（版本漂移）
     ok(L('package.json') && L('package-lock.json'), 'package.json + package-lock.json');
+    ok(['package.json', 'package-lock.json'].every(file =>
+      JSON.parse(fs.readFileSync(path.join(root, file), 'utf8')).version === VER), 'Linux 包中的程序版本 ' + VER);
     // ★ 这两个最容易漏：ocr-backend 是顶层 require，ocr-tesseract 是分支懒加载
     ok(L('tools/ocr.js') && L('tools/ocr-backend.js'), 'tools/ocr.js + ocr-backend.js');
     ok(L('tools/ocr-tesseract.js'), 'tools/ocr-tesseract.js（Linux OCR 后端，扫描件识别靠它）');
@@ -117,12 +130,23 @@ const countFiles = (dir) => {
     console.log(`    文件数 ${countFiles(root)}`);
 
     // deploy.sh 语法：优先用 Git Bash，其次 WSL
-    const bash = ['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\usr\\bin\\bash.exe']
-      .find(p => fs.existsSync(p));
+    const candidates = ['C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files\\Git\\usr\\bin\\bash.exe'];
+    // 便携版 Git 可能只提供 usr/bin/sh.exe。仅在确认它是 GNU Bash 后使用。
+    if (process.platform === 'win32') {
+      const git = spawnSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true });
+      if (git.status === 0 && git.stdout.trim()) {
+        const bin = path.resolve(git.stdout.trim(), '../../..', 'usr', 'bin');
+        candidates.push(path.join(bin, 'bash.exe'), path.join(bin, 'sh.exe'));
+      }
+    } else candidates.push('/bin/bash', '/usr/bin/bash');
+    const bash = candidates.find(p => fs.existsSync(p) && /GNU bash/i.test(
+      spawnSync(p, ['--version'], { encoding: 'utf8', windowsHide: true }).stdout || ''));
     const script = path.join(root, 'deploy', 'deploy.sh');
     let shOk = null;
     if (bash) {
-      shOk = spawnSync(bash, ['-n', script], { encoding: 'utf8', windowsHide: true }).status === 0;
+      const r = spawnSync(bash, ['-n', script], { argv0: 'bash', encoding: 'utf8', windowsHide: true });
+      shOk = r.status === 0;
+      if (!shOk) console.error(r.error || r.stderr);
     } else {
       // PATH 上的 bash.exe 是 WSL shim，直接跑会吐乱码警告并返回非 0，
       // 必须走 wsl.exe -e 才是真的检查语法

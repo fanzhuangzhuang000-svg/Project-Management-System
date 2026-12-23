@@ -130,7 +130,8 @@ async function waitFor (ms, fn) {
 }
 
 const backups = () => {
-  try { return fs.readdirSync(BACKUPDIR).filter(n => /^pms_\d{8}_\d{6}/.test(n)); } catch { return []; }
+  // 只统计已发布的备份。SQLite 生成副本时的 -journal 文件不是另一份备份。
+  return require('../backup.js').listBackups().filter(b => !b.safety).map(b => b.name);
 };
 
 async function main () {
@@ -192,9 +193,11 @@ async function main () {
     for (const f of backups()) { try { fs.unlinkSync(path.join(BACKUPDIR, f)); } catch { /* 占用中 */ } }
     const backAgain = await waitFor(6000, async () => backups().length > 0);
     check('删掉备份后，运行期会自己补一份（不用重启服务）', backAgain, '备份目录里还是空的');
-    const before = backups().length;
+    const before = backups();
     await sleep(2500);
-    check('同一天不会重复备份（幂等）', backups().length === before, `${before} → ${backups().length}`);
+    const after = backups();
+    check('同一天不会重复备份（幂等）', before.length === 1 && after.length === 1 && after[0] === before[0],
+      `${before.join(',')} → ${after.join(',')}`);
 
     /* ---------------- [5] 维护失败不能拖垮服务 ---------------- */
     console.log('\n  [5] 维护出问题也不影响服务');

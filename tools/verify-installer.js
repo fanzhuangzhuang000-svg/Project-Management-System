@@ -94,19 +94,27 @@ function killInstalled () {
   ps(`Get-Process node -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '${DIR}*' } | Stop-Process -Force -ErrorAction SilentlyContinue`);
 }
 
-/** 读快捷方式的目标 / 参数 / 图标。用 WScript.Shell 解析，比直接啃 .lnk 二进制稳 */
+/** 用 Windows Shell 读取已有文件，避免 WScript.Shell 将代码页外的路径读成空链接。 */
 function lnkInfo (lnk) {
-  // ⚠️ 必须先把 PowerShell 的输出编码设成 UTF-8。
-  // 5.1 往管道写东西时用的是系统 OEM 代码页（中文是 GBK），Node 按 utf8 解码
-  // 就会得到「��ϵͳ.vbs」这种乱码 —— 于是所有「快捷方式指向对不对」的断言
-  // 全部误报成红，而且看不出是编码问题（值看着像一串问号）。
-  const script = '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;'
-    + `$s=(New-Object -ComObject WScript.Shell).CreateShortcut('${lnk}');`
-    + '"$($s.TargetPath)|$($s.Arguments)|$($s.IconLocation)"';
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8',
+    '$shell=New-Object -ComObject Shell.Application',
+    '$folder=$shell.NameSpace([IO.Path]::GetDirectoryName($env:PMS_TEST_LINK))',
+    '$item=$folder.ParseName([IO.Path]::GetFileName($env:PMS_TEST_LINK))',
+    'if (!$item.IsLink) { throw "Expected shell link" }',
+    '$link=$item.GetLink',
+    "$icon=''",
+    '$null=$link.GetIconLocation([ref]$icon)',
+    '"$($link.Path)|$($link.Arguments)|$icon"',
+  ].join(';');
   const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
-    { encoding: 'utf8', timeout: 30000, windowsHide: true });
-  const out = (r.stdout || '').trim();
-  const [target = '', args = '', icon = ''] = out.split('|');
+    { encoding: 'utf8', timeout: 30000, windowsHide: true, env: { ...process.env, PMS_TEST_LINK: lnk } });
+  if (r.error || r.status !== 0) {
+    console.error('读取快捷方式失败', lnk, r.error?.message || r.stderr?.trim());
+    return { target: '', args: '', icon: '' };
+  }
+  const [target = '', args = '', icon = ''] = (r.stdout || '').trim().split('|');
   return { target: target.trim(), args: args.trim(), icon: icon.trim() };
 }
 
@@ -249,72 +257,35 @@ async function forceRmDir (dir, tries = 8) {
   const smStop = path.join(SM_DIR, '停止服务.lnk');
   const smUn = path.join(SM_DIR, '卸载.lnk');
   const autoLnk = path.join(STARTUP, '弱电项目管理系统.lnk');
-  const madeLnks = [deskLnk, smOpen, smStop, smUn, autoLnk].filter(p => fs.existsSync(p));
-
-  /**
-   * 这台机器建不出 .lnk 时，不该判产品有错 —— 但也绝不能悄悄放过。
-   *
-   * 两个判据，任一成立才算「环境不具备」：
-   *   ① 安装器自己写了「安装诊断.txt」（它在 MakeShortcut 失败时落一份文件）
-   *      —— 不用控制台输出，因为 GUI 子系统的程序在无控制台的会话里写 stderr 会丢，
-   *         CI 上实测整个 `[安装]` 输出一行都抓不到。
-   *   ② 本机连一个空白 .lnk 都建不出来（COM 探测，与产品逻辑无关）
-   *
-   * 而且必须「5 个 lnk 一个都没建出来」才算跳过：
-   *   若建出来一部分，说明能力是有的，缺的那个就是回归，照红。
-   */
   const diagFile = path.join(DIR, '安装诊断.txt');
-  const diag = fs.existsSync(diagFile) ? fs.readFileSync(diagFile, 'utf8') : '';
-  const installerSaysFail = /快捷方式没能创建|\[快捷方式失败\]/.test(diag);
-
-  const lnkCapable = (() => {
-    if (installerSaysFail) return false;
-    const probe = path.join(os.tmpdir(), 'elv-lnkcap-' + process.pid + '.lnk');
-    const cmd = process.env.SystemRoot || 'C:\\Windows';
-    const ps = "$s=New-Object -ComObject WScript.Shell;"
-      + "$l=$s.CreateShortcut('" + probe.replace(/'/g, "''") + "');"
-      + "$l.TargetPath='" + path.join(cmd, 'System32', 'cmd.exe') + "';"
-      + "$l.Save(); if (Test-Path '" + probe.replace(/'/g, "''") + "') { exit 0 } else { exit 1 }";
-    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { timeout: 20000, windowsHide: true });
-    try { fs.rmSync(probe, { force: true }); } catch { /* 忽略 */ }
-    return !r.error && r.status === 0;
-  })();
-
-  if (!lnkCapable && madeLnks.length === 0) {
-    S('桌面 / 开始菜单 / 开机自启快捷方式',
-      '这台机器建不出 .lnk（' + (installerSaysFail ? '安装器已记录：' + diag.split('\n').slice(0, 2).join(' ').trim().slice(0, 140)
-        : '本机 COM 探测失败，没有可用的桌面外壳')
-      + '）。程序本身正常，双击安装目录里的「启动系统.bat」即可使用');
-  } else {
-    ok('桌面快捷方式', fs.existsSync(deskLnk));
-    if (fs.existsSync(deskLnk)) {
-      const di = lnkInfo(deskLnk);
-      // ★ 这条是「桌面图标点了没反应」的回归测试：
-      // 老版本桌面图标指向「后台启动.vbs」—— 只起服务、不开浏览器，
-      // 用户双击后屏幕毫无变化，以为程序坏了。
-      ok('桌面图标指向「打开系统.vbs」（起服务并自动开浏览器）',
-        /打开系统\.vbs/i.test(di.args), di.args || '(空)');
-      ok('桌面图标用的是应用图标（不是 node 的绿色小恐龙）',
-        /app\.ico/i.test(di.icon), di.icon || '(默认)');
-    }
-    // 桌面上留两个图标（一个起服务一个开网页）是上一版的设计，用户分不清点哪个
-    ok('桌面上多余的「（打开）.url」已清掉',
-      !fs.existsSync(path.join(DESKTOP, '弱电项目管理系统（打开）.url')));
-    ok('开始菜单「打开系统」', fs.existsSync(smOpen));
-    ok('开始菜单「停止服务」', fs.existsSync(smStop));
-
-    // ★ 这条是「开始菜单里的卸载点了没反应」的回归测试：
-    // 老版本在复制「卸载.exe」之前就建了快捷方式，首次安装必然指向空路径。
-    ok('开始菜单「卸载」', fs.existsSync(smUn));
-    if (fs.existsSync(smUn)) {
-      const ui = lnkInfo(smUn);
-      ok('「卸载」指向真实存在的卸载.exe', !!ui.target && fs.existsSync(ui.target),
-        ui.target || '(空路径)');
-    }
-    ok('开机自启已设置', fs.existsSync(autoLnk));
+  if (fs.existsSync(diagFile)) console.log(fs.readFileSync(diagFile, 'utf8').slice(0, 1100));
+  // 按安装结果逐个检查。即使全部缺失，也不能用安装器自己的错误消息来判定环境不支持。
+  ok('安装目录下的打开与启动快捷方式', ['打开系统.lnk', '启动服务.lnk'].every(name => fs.existsSync(path.join(DIR, name))));
+  ok('开始菜单「启动服务」', fs.existsSync(path.join(SM_DIR, '启动服务.lnk')));
+  ok('桌面快捷方式', fs.existsSync(deskLnk));
+  if (fs.existsSync(deskLnk)) {
+    const di = lnkInfo(deskLnk);
+    ok('桌面使用 Windows 脚本宿主', path.basename(di.target).toLowerCase() === 'wscript.exe', di.target);
+    ok('桌面图标指向「打开系统.vbs」（起服务并自动开浏览器）',
+      /打开系统\.vbs/i.test(di.args), di.args || '(空)');
+    ok('桌面使用应用图标',
+      /app\.ico/i.test(di.icon), di.icon || '(默认)');
   }
-  // 下面两条跟桌面外壳无关，任何环境都该成立
+  // 桌面上留两个图标（一个起服务一个开网页）是上一版的设计，用户分不清点哪个
+  ok('桌面上多余的「（打开）.url」已清掉',
+    !fs.existsSync(path.join(DESKTOP, '弱电项目管理系统（打开）.url')));
+  ok('开始菜单「打开系统」', fs.existsSync(smOpen));
+  ok('开始菜单「停止服务」', fs.existsSync(smStop));
+
+  // ★ 这条是「开始菜单里的卸载点了没反应」的回归测试：
+  // 老版本在复制「卸载.exe」之前就建了快捷方式，首次安装必然指向空路径。
+  ok('开始菜单「卸载」', fs.existsSync(smUn));
+  if (fs.existsSync(smUn)) {
+    const ui = lnkInfo(smUn);
+    ok('「卸载」指向真实存在的卸载.exe', path.basename(ui.target) === '卸载.exe' && fs.existsSync(ui.target) && ui.args === '/uninstall',
+      ui.target || '(空路径)');
+  }
+  ok('开机自启已设置', fs.existsSync(autoLnk));
   ok('开始菜单目录', fs.existsSync(SM_DIR));
   ok('已注册到「应用和功能」', regExists());
   // 版本号曾经写死成 2.0.0，「应用和功能」里永远是错版本，报障时对不上号
@@ -350,7 +321,7 @@ async function forceRmDir (dir, tries = 8) {
 
   if (up) {
     const h = await (await fetch(BASE + '/api/health')).json();
-    ok('健康检查', h.ok === true, `v${h.version}`);
+    ok('安装后服务版本与发布版本一致', h.ok === true && h.version === pkgVer, `服务 v${h.version} / 预期 v${pkgVer}`);
 
     // 首次运行：admin / admin123
     const lr = await fetch(BASE + '/api/login', {

@@ -275,6 +275,83 @@ const skipCheck = (name, why) => {
     }
   }
 
+  // 通过页面上传合成 CSV。预览和取消都不应创建项目或单位。
+  try {
+    await goto('/import?table=projects', 'main input[type=file]', '项目导入');
+    const counts = () => ev(`Promise.all(['projects','partners'].map(async t =>
+      (await (await fetch('/api/list/' + t + '?limit=1')).json()).total))`);
+    const before = await counts();
+    await ev(`(() => {
+      const toggle = document.querySelector('main input[type=checkbox]');
+      if (!toggle.checked) toggle.click();
+    })()`);
+    await ev(`(() => {
+      const source = '项目名称,甲方单位\\r\\n预览测试项目,预览测试新单位\\r\\n,预览测试另一个单位';
+      const dt = new DataTransfer();
+      dt.items.add(new File([source], 'preview.csv', { type: 'text/csv' }));
+      const input = document.querySelector('main input[type=file]');
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await wait("document.body.innerText.includes('确认导入 1 条')", 8000, '导入预览');
+    check('预览列出待建单位和错误行', await ev("document.body.innerText.includes('待新建') && document.body.innerText.includes('第 3 行')"));
+    check('预览不写入项目和往来单位', JSON.stringify(before) === JSON.stringify(await counts()));
+    await ev("[...document.querySelectorAll('main button')].find(b => b.innerText.includes('取消预览')).click()");
+    await wait("!!document.querySelector('main input[type=file]')", 5000, '取消预览');
+    check('取消后无写入', JSON.stringify(before) === JSON.stringify(await counts()));
+  } catch (e) { check('预览后取消', false, e.message.slice(0, 90)); }
+
+  try {
+    await goto('/t/projects', 'table.tbl', '项目台账');
+    const picked = await ev(`(() => {
+      const boxes = [...document.querySelectorAll('main tbody input[type=checkbox]')].slice(0, 2);
+      for (const box of boxes) box.click();
+      return boxes.map(box => Number(box.getAttribute('aria-label').split(' ').pop()));
+    })()`);
+    await wait("document.body.innerText.includes('导出所选')", 5000, '所选导出');
+    const csv = await ev(`(async () => {
+      const url = new URL([...document.querySelectorAll('main a')].find(a => a.innerText.includes('导出所选')).href);
+      const text = await (await fetch(url)).text();
+      return { ids: url.searchParams.get('ids'), rows: text.trim().split(/\\r?\\n/).length - 1 };
+    })()`);
+    check('导出请求限定所选 ID，CSV 只有选中的两行', picked.length === 2 && csv.ids === picked.join(',') && csv.rows === 2);
+    check('跨页合计明确标为筛选合计', await ev("document.body.innerText.includes('筛选合计')"));
+    // 无头 Edge 可能将测试页置于后台，隐藏页不会派发媒体查询的布局更新。
+    await send('Page.bringToFront');
+    await wait("document.visibilityState === 'visible'", 5000, '前台测试页');
+    const narrow = await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    if (narrow.error) throw new Error(narrow.error.message);
+    await wait('window.innerWidth === 390', 5000, '切换到 390px 视口');
+    await wait("!!document.querySelector('dialog.nav-drawer')", 5000, '手机菜单');
+    await ev("document.querySelector('button[aria-label=打开菜单]').click()");
+    check('手机端可以打开菜单', await ev("!!document.querySelector('dialog[open] nav a')"));
+    await ev("document.querySelector('dialog[open] button[aria-label=关闭菜单]').click()");
+    await wait("!document.querySelector('dialog[open]') && !!document.querySelector('tbody .project-ledger-balance')", 5000, '关闭菜单并显示台账');
+    // main 的 clientWidth 会扣除系统滚动条。检查主栏是否铺满视口，并按表格实际可视范围核对余额列。
+    const layout = await ev(`(async () => {
+      await document.fonts.ready;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const main = document.querySelector('main').getBoundingClientRect();
+      const scroller = document.querySelector('.project-ledger-scroll');
+      const left = scroller.getBoundingClientRect().left + scroller.clientLeft;
+      const balance = scroller.querySelector('tbody .project-ledger-balance').getBoundingClientRect();
+      return {
+        viewport: document.documentElement.clientWidth, main: [main.left, main.right],
+        table: [left, left + scroller.clientWidth], balance: [balance.left, balance.right],
+      };
+    })()`);
+    const { viewport, main, table, balance } = layout;
+    check('手机端收起导航后能看到余额',
+      Math.abs(main[0]) <= 1 && Math.abs(main[1] - viewport) <= 1 &&
+      balance[0] >= Math.max(0, table[0]) && balance[1] > balance[0] && balance[1] <= Math.min(viewport, table[1]),
+      JSON.stringify(layout));
+  } catch (e) { check('台账与窄屏导航', false, e.message.slice(0, 90)); }
+  finally {
+    await send('Emulation.setDeviceMetricsOverride', { width: 1680, height: 1050, deviceScaleFactor: 1, mobile: false });
+    try { await wait("!document.querySelector('dialog.nav-drawer')", 5000, '恢复桌面菜单'); }
+    catch (e) { check('恢复桌面菜单', false, e.message); }
+  }
+
   // ---------- 项目详情 ----------
   console.log('[5.1] 设置页的智能助手与推送卡');
   try {

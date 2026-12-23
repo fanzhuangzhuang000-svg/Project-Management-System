@@ -8,7 +8,7 @@ import { cn } from '@/lib/utils'
 
 export default function TrashPage() {
   const [data, setData] = useState<{ rows: any[]; stats: any } | null>(null)
-  const { refreshDash, meta } = useApp()
+  const { refreshDash, refreshMeta, meta } = useApp()
   const toast = useToast()
   const { confirm, confirmNode } = useConfirm()
 
@@ -70,7 +70,14 @@ export default function TrashPage() {
                     <td>
                       <div className="flex items-center justify-end gap-1.5">
                         <Button size="sm" variant="soft" onClick={async () => {
-                          try { const x = await http.restore(r.id); toast(`已还原 ${x.restored} 条`, 'ok'); void load(); void refreshDash() }
+                          try {
+                            const x = await http.restore(r.id)
+                            const kept = x.conflicts?.length || 0
+                            const msg = [`已还原 ${x.restored} 条`, x.skipped && `跳过 ${x.skipped} 条重复记录`,
+                              kept && `${kept} 处关联已变动，保留现状`].filter(Boolean).join('，')
+                            toast(msg, kept || x.skipped ? 'warn' : 'ok', 5000)
+                            void load(); void refreshDash(); void refreshMeta()
+                          }
                           catch (e) { toast((e as Error).message, 'err') }
                         }}><RotateCcw size={14} /> 还原</Button>
                         <Button size="sm" variant="danger" onClick={async () => {

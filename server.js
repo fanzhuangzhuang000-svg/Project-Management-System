@@ -48,7 +48,7 @@ const APP_NAME = '弱电智能化工程项目管理系统';
  * ⚠️ 兜底常量必须和 package.json 的 version 一致 —— 由
  *    tools/version-consistency-test.js 断言，对不上 CI 直接红。
  */
-const VERSION_FALLBACK = '2.0.0';
+const VERSION_FALLBACK = '2.1.0';
 function detectVersion () {
   for (const f of [path.join(__dirname, 'package.json'), path.join(__dirname, '..', 'package.json')]) {
     try {
@@ -419,10 +419,11 @@ function csvCell (v) {
 
 function toCSV (table, data) {
   const def = TABLES[table];
-  const headers = def.fields.map(f => f.label);
+  const fields = def.fields.filter(f => !f.quick);
+  const headers = fields.map(f => f.label);
   const lines = [headers.map(csvCell).join(',')];
   for (const r of data.rows) {
-    lines.push(def.fields.map(f => {
+    lines.push(fields.map(f => {
       const isRef = f.type === 'ref';
       const v = isRef ? (r[`${f.name}_name`] ?? '') : r[f.name];
       return csvCell(v);
@@ -1622,19 +1623,8 @@ async function handleApi (req, res, url) {
     if (!guardTable(req, res, 'contracts', 'write')) return;
     let body = {};
     try { body = await readBody(req); } catch { /* 允许空体 */ }
-    if (body.preview) {
-      const c = dbf.db.prepare('SELECT * FROM contracts WHERE id = ?').get(parseInt(a, 10));
-      if (!c) return sendJSON(res, 404, { error: '合同不存在' });
-      const { parsePaymentTerms } = require('./tools/extract.js');
-      const p = parsePaymentTerms(c.payment_terms || '');
-      return sendJSON(res, 200, {
-        ok: true, preview: true,
-        contract: { id: c.id, name: c.name, amount: dbf.round2(c.amount), direction: c.direction, terms: c.payment_terms },
-        nodes: p.nodes, sum: p.sum, amountWan: p.amountWan,
-        existing: dbf.db.prepare('SELECT COUNT(*) n FROM schedules WHERE contract_id = ?').get(c.id).n,
-      });
-    }
-    const r = dbf.generatePlan(a, { force: !!body.force });
+    const r = dbf.generatePlan(a, { preview: body.preview === true, force: body.force === true, revision: body.revision });
+    if (r.preview) return sendJSON(res, 200, r);
     if (r.error) return sendJSON(res, 400, r);
     console.log(`[计划] 合同#${a} 生成 ${r.created} 个收付款计划节点`);
     const cName = (dbf.db.prepare('SELECT name FROM contracts WHERE id = ?').get(parseInt(a, 10)) || {}).name;
@@ -1868,6 +1858,7 @@ async function handleApi (req, res, url) {
       for (const p of parts) {
         if (p.headers.name === 'auto_create_partners') autoCreate = p.data.toString('utf8') === '1';
       }
+      if (autoCreate && !guardTable(req, res, 'partners', 'write')) return;
       const out = importer.runImport(table, parsed.headers, parsed.rows, {
         preview: q.preview === '1',
         autoCreatePartners: autoCreate,
@@ -1926,44 +1917,13 @@ async function handleApi (req, res, url) {
       }
     }
 
-    // 先做快照存进回收站（30 天内可还原）
-    let trashId = null;
-    let trashError = null;
-    try {
-      // ⚠️ 这里原来是 recordLabel(a, ...)，但 /api/batch-delete 的路径里没有第二段，
-      //    `a` 是 undefined —— 而 recordLabel 拿不到表定义就退回 `#12`。
-      //    后果：批量删掉的东西在回收站里全叫 "#12"、"#13"，日志里也一样，
-      //    想还原时根本认不出哪条是哪条，只能一条条点开看。表名应该用 table。
-      const label = ids.map(id => recordLabel(table, dbf.db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id))).filter(Boolean).join('、').slice(0, 80);
-      const payload = trash.capture(table, ids);
-      trashId = trash.push(table, ids, payload, operatorOf(req), label);
-    } catch (e) {
-      // ⚠️ 不能只打一行日志就照删：快照失败 = 这批数据删掉之后**再也还原不了**，
-      //    而界面上写的是「删除的记录会进回收站，30 天内可以还原」。
-      //    必须把失败原因带回前端，让用户至少知道自己放弃了退路。
-      trashError = e.message;
-      console.log('[回收站] 快照失败，本次删除无法还原：' + e.message);
-    }
-
-    // 附件必须在删业务数据之前处理：子记录删掉后就找不到挂在它们身上的附件了
-    // 默认「留在回收站」，理由同单条删除（见上面那段注释）：界面承诺 30 天内可还原，
-    // 就不能在删除的当下把扫描件先毁掉。
-    const keep = body.keepAttachments === undefined ? true : !!body.keepAttachments;
-    let removedFiles = 0;
-    let keptFiles = 0;
-    for (const id of ids) {
-      try {
-        if (keep) keptFiles += table === 'projects' ? attach.detachForProject(id) : attach.detachForRecord(table, id);
-        else removedFiles += table === 'projects' ? attach.removeForProject(id) : attach.removeForRecord(table, id);
-      } catch { /* 单个失败不影响整体 */ }
-    }
-
-    const r = dbf.batchDelete(table, ids, { cascade: true });
+    const keep = body.keepAttachments !== false;
+    const label = ids.map(id => recordLabel(table, dbf.db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(id))).filter(Boolean).join('、').slice(0, 80);
+    const r = trash.move(table, ids, operatorOf(req), label, keep);
     if (r.error) return sendJSON(res, 400, r);
-    writeLog(req, 'batch_delete', table, null, `${ids.length} 条`,
-      keep ? `附件 ${keptFiles} 个留在回收站` : `含附件 ${removedFiles} 个`);
-    console.log(`[批量删除] ${TABLES[table].label}：${r.deleted} 条，${keep ? '保留' : '删除'}附件 ${keep ? keptFiles : removedFiles} 个`);
-    return sendJSON(res, 200, { ...r, removedFiles, keptFiles, keptAttachments: keptFiles, kept: keep, trashId, trashError });
+    if (r.deleted) writeLog(req, 'batch_delete', table, null, `${r.deleted} 条`,
+      keep ? `附件 ${r.keptFiles} 个留在回收站` : `含附件 ${r.removedFiles} 个`);
+    return sendJSON(res, 200, { ...r, keptAttachments: r.keptFiles, kept: keep });
   }
 
   if (head === 'get' && a && b) {
@@ -1985,7 +1945,7 @@ async function handleApi (req, res, url) {
     // 识别后"新建合同/发票并填入"时，直接把附件挂到新记录上
     const attachIds = Array.isArray(body.__attach_ids) ? body.__attach_ids : [];
     delete body.__attach_ids;
-    // 项目台账表单里的「收入合同额」快捷录入：填了顺便建/更新这个项目的主合同。
+    // 项目台账表单里的「收入合同额」快捷录入：仅新建时允许创建主合同。
     // 金额的唯一来源仍然是合同表，这里只是把「建项目 + 录金额」合成一步。
     const mainContract = a === 'projects' && body._main_contract !== undefined && body._main_contract !== ''
       ? Number(body._main_contract) : null;
@@ -1998,41 +1958,30 @@ async function handleApi (req, res, url) {
     // 快捷录金额。必须再查一次合同写权限，不能让「能改项目」变成「能改合同」。
     let note = null;
     if (mainContract !== null && Number.isFinite(mainContract) && mainContract > 0) {
-      if (!auth.canWrite(req.user.perms, 'contracts')) {
+      if (id) {
+        // 旧表单可能回传已含变更或过时的汇总。编辑项目绝不写入合同。
+        note = '项目已保存，未修改合同金额。请在「合同管理」中调整原签约金额。';
+      } else if (!auth.canWrite(req.user.perms, 'contracts')) {
         note = '项目已保存。但没有编辑「合同管理」的权限，合同金额没录进去，请联系管理员。';
       } else {
         try {
           const row = dbf.db.prepare(`SELECT * FROM ${a} WHERE id = ?`).get(r.id) || {};
-          const existing = dbf.db.prepare(
-            "SELECT id, amount FROM contracts WHERE project_id = ? AND direction = 'in' ORDER BY id").all(r.id);
-          if (existing.length === 0) {
-            const cr = dbf.insertRow('contracts', {
-              project_id: r.id,
-              direction: 'in',
-              name: (row.name || '项目') + ' 主合同',
-              category: '项目合同',
-              amount: mainContract,
-              partner_id: row.client_id || null,
-              sign_date: row.start_date || dbf.today(),
-              status: '执行中',
-            });
-            if (cr.error) {
-              note = '项目已保存，但主合同没建成：' + cr.error;
-            } else {
-              note = `项目已保存，并自动建了一份主合同（${(mainContract / 10000).toFixed(1)} 万元）。`
-                + '分包、采购等支出合同请到「合同管理」里录。';
-              writeLog(req, 'create', 'contracts', cr.id, (row.name || '') + ' 主合同', '由项目台账自动创建');
-            }
-          } else if (existing.length === 1) {
-            if (Number(existing[0].amount) !== mainContract) {
-              dbf.updateRow('contracts', existing[0].id, { amount: mainContract });
-              note = `主合同金额已更新为 ${(mainContract / 10000).toFixed(1)} 万元。`;
-              writeLog(req, 'update', 'contracts', existing[0].id, (row.name || '') + ' 主合同',
-                `金额 ${Number(existing[0].amount)} → ${mainContract}（由项目台账修改）`);
-            }
+          const cr = dbf.insertRow('contracts', {
+            project_id: r.id,
+            direction: 'in',
+            name: (row.name || '项目') + ' 主合同',
+            category: '项目合同',
+            amount: mainContract,
+            partner_id: row.client_id || null,
+            sign_date: row.start_date || dbf.today(),
+            status: '执行中',
+          });
+          if (cr.error) {
+            note = '项目已保存，但主合同没建成：' + cr.error;
           } else {
-            note = `项目已保存。这个项目已经有 ${existing.length} 份收入合同，`
-              + '金额请到「合同管理」里逐份修改，这里没有动它们。';
+            note = `项目已保存，并自动建了一份主合同（${(mainContract / 10000).toFixed(1)} 万元）。`
+              + '分包、采购等支出合同请到「合同管理」里录。';
+            writeLog(req, 'create', 'contracts', cr.id, (row.name || '') + ' 主合同', '由项目台账自动创建');
           }
         } catch (e) {
           note = '项目已保存，但处理合同金额时出错：' + e.message;
@@ -2050,7 +1999,13 @@ async function handleApi (req, res, url) {
     const after = dbf.db.prepare(`SELECT * FROM ${a} WHERE id = ?`).get(r.id);
     const label = recordLabel(a, after);
     if (id) {
-      const diff = logmod.diffFields(a, before, after);
+      let diff = logmod.diffFields(a, before, after);
+      if (r.linkedPayments?.length) {
+        note = `发票已作废，原关联的 ${r.linkedPayments.length} 笔收付款已保留，请复核并重新关联有效发票。`;
+        diff = [...(diff || []), {
+          field: '原关联收付款', from: r.linkedPayments.map(id => '#' + id).join('、'), to: '保留待复核',
+        }];
+      }
       if (diff) writeLog(req, 'update', a, r.id, label, diff);
     } else {
       writeLog(req, 'create', a, r.id, label, null);
@@ -2075,17 +2030,7 @@ async function handleApi (req, res, url) {
         dependents: Object.fromEntries(blockers),
       });
     }
-    // 附件必须先于业务数据处理：子记录删掉后就找不到挂在它们身上的附件了。
-    // keepAttachments=1 表示只删记录、把扫描件留在附件库里（解除关联，不会被自动清理）
-    //
-    // ⚠️ 默认值从「删文件」改成「留文件」（2026-10）。
-    //    原来不传这个参数（界面从来不传）就当场把文件删了，而界面上写的是
-    //    「删除的记录会进回收站，30 天内可以还原」—— 记录确实能还原，
-    //    附件却早就没了，还原回来是个空项目。用户以为有 30 天反悔期，其实没有。
-    //    现在默认解除关联、文件留下；等回收站条目被「彻底删除」或满 30 天
-    //    （trash.purge → attach.remove）才真正删掉，与回收站的承诺对齐。
-    //    显式传 false 仍然是立即删文件（老调用方/清理脚本行为不变）。
-    const keep = body.keepAttachments === undefined ? true : !!body.keepAttachments;
+    const keep = body.keepAttachments !== false;
     const numId = idOf(b);
     if (numId === null) return sendJSON(res, 400, { error: '编号不正确' });
     const target = dbf.db.prepare(`SELECT * FROM ${a} WHERE id = ?`).get(numId);
@@ -2097,33 +2042,14 @@ async function handleApi (req, res, url) {
     if (!target) return sendJSON(res, 404, { error: '记录不存在（可能已被别人删掉，刷新看一下）' });
     const label = recordLabel(a, target);
 
-    // 先做快照存进回收站（30 天内可还原）
-    let trashId = null;
-    let trashError = null;
-    try {
-      const payload = trash.capture(a, [numId]);
-      trashId = trash.push(a, [numId], payload, operatorOf(req), label);
-    } catch (e) {
-      // 同批量删除：快照失败要说出来，不能删完还宣称"能还原"
-      trashError = e.message;
-      console.log('[回收站] 快照失败，本次删除无法还原：' + e.message);
-    }
-
-    let removedAttachments = 0;
-    let keptAttachments = 0;
-    if (keep) {
-      keptAttachments = a === 'projects' ? attach.detachForProject(b) : attach.detachForRecord(a, b);
-    } else {
-      removedAttachments = a === 'projects' ? attach.removeForProject(b) : attach.removeForRecord(a, b);
-    }
-    const r = blockers.length ? dbf.deleteCascade(a, b) : dbf.deleteRow(a, b);
+    const r = trash.move(a, [numId], operatorOf(req), label, keep);
     if (r.error) return sendJSON(res, 400, r);
+    if (!r.deleted) return sendJSON(res, 404, { error: '记录已不存在，请刷新。' });
     writeLog(req, 'delete', a, numId, label,
-      keep ? `附件 ${keptAttachments} 个留在回收站` : `含附件 ${removedAttachments} 个`);
-    return sendJSON(res, 200, { ok: true, removedAttachments, keptAttachments, kept: keep, trashId, trashError });
+      keep ? `附件 ${r.keptFiles} 个留在回收站` : `含附件 ${r.removedFiles} 个`);
+    return sendJSON(res, 200, { ...r, removedAttachments: r.removedFiles, keptAttachments: r.keptFiles, kept: keep });
   }
 
-  // ---------------- 回收站 ----------------
   if (head === 'trash') {
     if (!guardSys(req, res, 'trash', '回收站')) return;
     if (!a && method === 'GET') {
