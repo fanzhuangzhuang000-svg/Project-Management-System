@@ -147,4 +147,62 @@ jobs:
         with:
           name: elv-pms-artifacts
           path: dist-artifacts/*
+          if-no-files-found: error
           retention-days: 7
+
+  # 只发布 PR #2 合入 master 后实际通过装机和数据库测试的 v2.1.0 产物。
+  # 其余推送不发布，常规标签发布仍由 release.yml 处理。
+  release-210:
+    name: 发布 v2.1.0 正式版
+    needs: [test, integration]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+      github.repository == 'fanzhuangzhuang000-svg/Project-Management-System' &&
+      startsWith(github.event.head_commit.message, 'release: v2.1.0 (#2)')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: elv-pms-artifacts
+          path: dist-artifacts
+      - name: 校验并发布本次测试通过的文件
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v2.1.0
+          files=(dist-artifacts/elv-pms-2.1.0-{windows-standalone.exe,docker.zip,linux.tar.gz})
+          for file in "${files[@]}"; do
+            test -s "$file"
+          done
+          sha256sum "${files[@]}"
+          # 已有标签或版本时不覆盖，也不把标签移动到其他提交。
+          existing="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')"
+          if grep -Fxq "refs/tags/$tag" <<< "$existing"; then
+            echo "::error::标签 $tag 已存在，停止发布"
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          ## 安装与升级
+
+          - Windows 单机版下载 `elv-pms-2.1.0-windows-standalone.exe`，自带运行环境。
+          - Docker 部署下载 `elv-pms-2.1.0-docker.zip`。
+          - Linux 原生部署下载 `elv-pms-2.1.0-linux.tar.gz`。
+
+          升级前请备份数据库和附件。Windows 覆盖安装请选择原安装目录。升级不会自动修正历史合同金额或重新生成已有收付款计划。
+
+          ## 主要更新
+
+          - 修复编辑项目时重复计入变更、覆盖生成计划时追加重复节点的问题。
+          - 清理和还原回收站时，保留后来建立的附件及收付款关联。
+          - 导入先预览再确认，修正中文进销项、Excel 百分比税率和作废发票统计。
+          - 优化工作台、移动端导航、项目台账和深色主题，修复勾选导出和跨页排序。
+          - 改进备份恢复、PostgreSQL 断线处理和 Windows 中文快捷方式。
+          NOTES
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "弱电项目管理系统 $tag" --notes-file notes.md --latest "${files[@]}"

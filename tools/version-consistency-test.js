@@ -32,6 +32,14 @@ function ok (cond, name, detail) {
 // ── 1. package.json 自身形态 ──
 ok(/^\d+\.\d+\.\d+/.test(pkgVersion), 'package.json 的 version 是 x.y.z 形态', pkgVersion);
 
+for (const file of ['web/package.json', 'package-lock.json', 'web/package-lock.json']) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, file), 'utf8'));
+  ok(manifest.version === pkgVersion, file + ' 的版本与主程序一致', manifest.version);
+  if (file.endsWith('-lock.json')) {
+    ok(manifest.packages?.['']?.version === pkgVersion, file + ' 的根包版本一致', manifest.packages?.['']?.version);
+  }
+}
+
 // ── 2. server.js 的兜底版本号必须跟上 ──
 const mFallback = /const VERSION_FALLBACK = '([^']+)'/.exec(src);
 ok(!!mFallback, 'server.js 里有 VERSION_FALLBACK 常量');

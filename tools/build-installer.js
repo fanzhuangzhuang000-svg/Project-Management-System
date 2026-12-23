@@ -182,9 +182,16 @@ function copyDir (from, to) {
   // 以前安装器里写死 DisplayVersion = "2.0.0"，而 package.json 是 1.1.1，
   // 「应用和功能」里看到的版本永远是错的，报障时光对版本号就要扯半天。
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  if (!pkg.version) throw new Error('package.json 里没有 version');
+  const version = /^(\d+\.\d+\.\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(pkg.version);
+  if (!version) throw new Error('package.json 缺少有效的版本号');
   const verCs = path.join(OUT, 'BuildInfo.cs');
   fs.writeFileSync(verCs, `// 由 tools/build-installer.js 生成，不要手改
+using System.Reflection;
+[assembly: AssemblyProduct("弱电智能化工程项目管理系统")]
+[assembly: AssemblyTitle("弱电项目管理系统安装程序")]
+[assembly: AssemblyVersion("${version[1]}.0")]
+[assembly: AssemblyFileVersion("${version[1]}.0")]
+[assembly: AssemblyInformationalVersion("${pkg.version}")]
 namespace ElvPmsSetup {
     static class BuildInfo {
         public const string Version = "${pkg.version}";

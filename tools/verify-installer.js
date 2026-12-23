@@ -321,7 +321,7 @@ async function forceRmDir (dir, tries = 8) {
 
   if (up) {
     const h = await (await fetch(BASE + '/api/health')).json();
-    ok('健康检查', h.ok === true, `v${h.version}`);
+    ok('安装后服务版本与发布版本一致', h.ok === true && h.version === pkgVer, `服务 v${h.version} / 预期 v${pkgVer}`);
 
     // 首次运行：admin / admin123
     const lr = await fetch(BASE + '/api/login', {

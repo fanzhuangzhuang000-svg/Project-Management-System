@@ -1092,7 +1092,7 @@ End Function
 
             public SetupForm()
             {
-                Text = APP_NAME + " 安装程序";
+                Text = APP_NAME + " v" + BuildInfo.Version + " 安装程序";
                 FormBorderStyle = FormBorderStyle.FixedDialog;
                 MaximizeBox = false; MinimizeBox = false;
                 StartPosition = FormStartPosition.CenterScreen;
