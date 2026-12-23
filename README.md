@@ -3,16 +3,32 @@
 给弱电/智能化工程公司内部用的一套轻量项目管理系统。围绕 **项目 → 合同（收入/支出）→ 收付款计划 → 收付款 → 发票 → 材料设备** 这条主线，
 把「一个项目签了几份合同、该收多少、收了多少、还欠多少、开了多少票、买了多少设备、这个项目到底赚不赚钱」一次算清楚。
 
-三个亮点：
+几个亮点：
 
 - **扫描件自动识别** —— 合同、发票的 PDF 或照片传上去，自动认出编号、金额、甲乙方、税率、价税合计，自动关联到已有项目和往来单位，一键填表
 - **收付款计划与逾期预警** —— 按合同付款条款自动拆成收款节点，实时算出每个节点的冲抵进度，谁欠钱、欠多久一目了然
 - **Excel 批量导入** —— 现成的历史台账直接导进来，不用一条条敲
+- **AI 经营分析助手（可选）** —— 接入 DeepSeek 等大模型，直接问「哪个项目还欠多少钱」，支持查明细、导出 Word 报告和每日经营简报推送
 
 单机版内置 SQLite，源码运行需要 Node.js 22.13.0 或以上版本。专业版可选配
 PostgreSQL / MinIO（依赖见 `package.json`）。识别用系统自带引擎
 （Windows 用内置中文 OCR，Linux 用 Tesseract），不联网、不上云。
 Linux 上另需系统包：`apt install tesseract-ocr tesseract-ocr-chi-sim poppler-utils`。
+
+---
+
+## 当前版本：v2.1.0
+
+三平台安装包见 [Releases](https://github.com/fanzhuangzhuang000-svg/Project-Management-System/releases) 页面。**v2.1.0 主要更新：**
+
+- 修复编辑项目时重复计入变更、覆盖生成计划时追加重复节点的问题
+- 清理和还原回收站时，保留后来建立的附件及收付款关联；彻底删除前校验快照归属
+- Excel 导入改为先预览再确认，支持中文进销项、百分比税率，作废发票不计入统计
+- 优化工作台、项目台账、移动端导航和深色主题，修复勾选导出与跨页排序
+- 改进备份恢复校验、PostgreSQL 断线处理和 Windows 中文快捷方式
+
+v2.0.0 起还包含：多租户隔离修复、PostgreSQL / MinIO 专业版支持、多进程集群、
+看板缓存与索引优化，以及 Windows / Docker / Linux 三平台统一交付包。
 
 ---
 
@@ -65,11 +81,11 @@ node tools/verify-artifacts.js           # 校验包里东西齐全
 
 ### 方式一：安装版（推荐，不用装 Node）
 
-双击 **`elv-pms-1.0.0-windows-standalone.exe`**（从 [Releases](../../releases) 下载，约 32 MB），一路「下一步」就行。
+双击 **`elv-pms-*-windows-standalone.exe`**（从 [Releases](../../releases) 下载，当前 2.1.0 版约 35 MB），一路「下一步」就行。
 
 > 开发者注：本仓库内 `node tools\build-artifacts.js` 打出的原始文件叫 `dist-installer\弱电项目管理系统-安装程序.exe`，发布到 Release 时重命名为上面的 `elv-pms-*-windows-standalone.exe`。
 
-安装包 32 MB，**已经带好了 Node 运行环境**，目标电脑不需要另外装任何东西。
+安装包约 35 MB，**已经带好了 Node 运行环境**，目标电脑不需要另外装任何东西。
 
 装完的效果：
 
@@ -1189,7 +1205,7 @@ node tools\build-installer.js
 做法上**不依赖 Inno Setup / NSIS / 7-Zip**，只用 Windows 自带的 .NET 编译器：
 
 1. 把 `node.exe`（83 MB）+ 后端模块 + `public/` 暂存成一个目录
-2. 压成 zip（83 MB → 32 MB）
+2. 压成 zip（约 85 MB → 约 35 MB）
 3. 用 `csc.exe` 把 C# 写的安装程序编译成 exe，zip 作为**内嵌资源**打进去
 4. 运行时 `ZipArchive` 解出来
 
@@ -1378,7 +1394,7 @@ node tools\gen-license.js                                             :: 不带�
 node tools\run-all.js
 ```
 
-它会依次做：前端构建 → 纯函数单元测试 → 27 个测试套件 → OCR 自检（4 个素材）
+它会依次做：前端构建 → 纯函数单元测试 → 41 个测试套件 → OCR 自检（4 个素材）
 → 打安装包 → 安装/覆盖安装验证，最后给一张汇总表。
 
 > 环境变量：`PMS_NPM` 指定 npm 路径（默认 `npm`），`PMS_INSTALLER_OUT` 指定安装包输出目录。
@@ -1386,23 +1402,25 @@ node tools\run-all.js
 也可以单独跑某个脚本。服务启动后：
 
 ```
-node tools\auth-test.js                                     :: 37 项，登录、会话、按模块授权、越权拦截
+node tools\auth-test.js                                     :: 38 项，登录、会话、按模块授权、越权拦截
 node tools\perm-test.js                                     :: 35 项，表级越权回归（附件/搜索/驾驶舱按权限过滤）
 node tools\upgrade-test.js                                  :: 47 项，登录限速/到期预警/发票勾稽/应付口径/合同变更/快照
-node tools\unit-test.js                                     :: 22 项，纯函数边界（金额解析 / 编号清洗 / 付款条款）
-node tools\perf-test.js                                     :: 17 项，防 N+1 与分页下推的性能回归
+node tools\unit-test.js                                     :: 27 项，纯函数边界（金额解析 / 编号清洗 / 付款条款）
+node tools\perf-test.js                                     :: 18 项，防 N+1 与分页下推的性能回归
 node tools\plan-test.js                                     :: 14 项，付款条款解析
 node tools\multi-test.js                                    :: 20 项，子系统多选（筛选/统计/导入）
-node tools\batch-test.js                                    :: 24 项，勾选批量删除与附件取舍
+node tools\batch-test.js                                    :: 31 项，勾选批量删除与附件取舍
 node tools\import-test.js                                   :: 37 项，批量导入
-node tools\features-test.js                                 :: 43 项，费用/毛利/账龄/回收站还原/日志/对账单
-node tools\ocr-chain-test.js                                :: 25 项，扫描件上传→OCR→按识别结果建单→附件自动归位
+node tools\features-test.js                                 :: 66 项，费用/毛利/账龄/回收站还原/日志/对账单
+node tools\ocr-chain-test.js                                :: 29 项，扫描件上传→OCR→按识别结果建单→附件自动归位
 node tools\run-all.js                                       :: 一条命令跑完上面全部（含构建与安装包验证）
-node tools\ui-react-test.js                                 :: 69 项，前端界面（设计规格 + 13 个页面 + 录入/批量/搜索/对账单/识别填入）
+node tools\ui-react-test.js                                 :: 134 项，前端界面（设计规格 + 各页面 + 录入/批量/搜索/对账单/识别填入）
 node tools\ocr-selftest.js <文件>                            :: 对任意 PDF/图片跑识别并打印结果
 ```
 
-合计 645 项（另有安装包验证 55 项）。`ui-react-test.js` 会自己拉起无头浏览器，真实走一遍登录 → 总览 → 各页面 → 新建项目 → 项目详情 → 批量删除 → 扫描件识别填入，并检查全过程 JS 报错。
+当前 `master` 在 CI 上合计 **1395 项**主程序测试全部通过（另有 1 个专业版集成套件在 Linux 任务中单独跑），
+交付包内容校验之外还有装机验证 26 项、安装/卸载端到端以及运行中覆盖安装验证。
+`ui-react-test.js` 会自己拉起无头浏览器，真实走一遍登录 → 总览 → 各页面 → 新建项目 → 项目详情 → 批量删除 → 扫描件识别填入，并检查全过程 JS 报错。
 
 > 测试会创建一个临时管理员账号 testadmin（密码每次随机、只存在内存里），跑完可以到「成员管理」里删掉，不影响真实的 admin。
 > 测试全部从 127.0.0.1 发起，`test-auth.js` 会在开跑前清掉登录失败计数，避免用例之间互相锁死。
