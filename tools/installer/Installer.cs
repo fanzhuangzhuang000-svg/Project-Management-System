@@ -319,10 +319,16 @@ End Function
             // 否则开始菜单里的「卸载」指向一个不存在的路径，点了毫无反应。
             CopyUninstaller();
             if (log != null) log("正在创建快捷方式…");
+            shortcutFails.Clear();
             CreateShortcuts();
-            // 失败就如实报（原因带异常类型和消息）。
-            // 验证脚本靠这一行区分「这台机器建不出快捷方式」和「安装器压根没建」——
-            // 前者是环境（CI runner、无桌面外壳的精简系统），后者是回归。
+            if (log != null) log("正在注册卸载信息…");
+            RegisterUninstall();
+            if (!noAutostart)
+            {
+                if (log != null) log("正在设置开机自启…");
+                SetAutoStart(true);
+            }
+            // 包括启动文件夹里的快捷方式。静默安装也要留下具体失败原因。
             if (shortcutFails.Count > 0)
             {
                 string detail = string.Join("\r\n  ", shortcutFails.ToArray());
@@ -336,17 +342,10 @@ End Function
                         "以下快捷方式没能创建（" + shortcutFails.Count + " 个）：\r\n  " + detail
                         + "\r\n\r\n程序本身不受影响：双击安装目录里的「启动系统.bat」即可正常使用。\r\n"
                         + "常见原因：这台机器没有可用的桌面外壳（远程/服务会话、精简系统），"
-                        + "或安全策略禁止了 WScript.Shell 创建快捷方式。\r\n",
+                        + "或没有权限写入快捷方式目录。\r\n",
                         new UTF8Encoding(false));
                 }
                 catch { /* 诊断文件写不出来不影响安装 */ }
-            }
-            if (log != null) log("正在注册卸载信息…");
-            RegisterUninstall();
-            if (!noAutostart)
-            {
-                if (log != null) log("正在设置开机自启…");
-                SetAutoStart(true);
             }
             if (log != null) log("正在启动服务…");
             StartServer();
@@ -636,25 +635,51 @@ End Function
             return Path.Combine(installDir, "node.exe");
         }
 
-        /// <summary>快捷方式创建失败的原因（一个都没建出来时，安装器要如实报出来）</summary>
-        static List<string> shortcutFails = new List<string>();
+        static readonly List<string> shortcutFails = new List<string>();
+
+        // WScript.Shell 在系统代码页无法表示文件名时会保存失败。用 Unicode 接口写路径、参数及 .lnk。
+        [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+        class ShellLink { }
+
+        // 必须保留 shobjidl_core.h 中的原始方法顺序，未调用的槽位也不能删。
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int count, IntPtr findData, uint flags);
+            void GetIDList(out IntPtr list);
+            void SetIDList(IntPtr list);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder description, int count);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string description);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int count);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder arguments, int count);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
+            void GetHotkey(out ushort hotkey);
+            void SetHotkey(ushort hotkey);
+            void GetShowCmd(out int command);
+            void SetShowCmd(int command);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int count, out int index);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+            void Resolve(IntPtr window, uint flags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+        }
 
         static void MakeShortcut(string lnkPath, string target, string arguments, string workDir, string desc, string icon)
         {
             try
             {
-                Type t = Type.GetTypeFromProgID("WScript.Shell");
-                object sh = Activator.CreateInstance(t);
-                object lnk = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, sh, new object[] { lnkPath });
-                Type lt = lnk.GetType();
-                lt.InvokeMember("TargetPath", BindingFlags.SetProperty, null, lnk, new object[] { target });
-                if (arguments != null && arguments.Length > 0)
-                    lt.InvokeMember("Arguments", BindingFlags.SetProperty, null, lnk, new object[] { arguments });
-                lt.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, lnk, new object[] { workDir });
-                if (desc != null) lt.InvokeMember("Description", BindingFlags.SetProperty, null, lnk, new object[] { desc });
-                if (icon != null && File.Exists(icon))
-                    lt.InvokeMember("IconLocation", BindingFlags.SetProperty, null, lnk, new object[] { icon + ",0" });
-                lt.InvokeMember("Save", BindingFlags.InvokeMethod, null, lnk, null);
+                var link = (IShellLinkW)new ShellLink();
+                try
+                {
+                    link.SetPath(target);
+                    if (!string.IsNullOrEmpty(arguments)) link.SetArguments(arguments);
+                    link.SetWorkingDirectory(workDir);
+                    if (!string.IsNullOrEmpty(desc)) link.SetDescription(desc);
+                    if (!string.IsNullOrEmpty(icon) && File.Exists(icon)) link.SetIconLocation(icon, 0);
+                    ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(lnkPath, true);
+                }
+                finally { Marshal.FinalReleaseComObject(link); }
             }
             catch (Exception ex)
             {
